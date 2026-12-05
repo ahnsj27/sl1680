@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.bak*
+.venv/
+*.gguf
+*.synap
+*.onnx
+snapshots/*.jpg
+llm_reports.jsonl
