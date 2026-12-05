@@ -7,3 +7,7 @@ __pycache__/
 *.onnx
 snapshots/*.jpg
 llm_reports.jsonl
+faces_db.json
+face_thumbs/
+output/
+tmp/
