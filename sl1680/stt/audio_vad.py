@@ -76,8 +76,17 @@ class AlsaVadStreamer:
         min_speech_sec: float = 0.85,
         max_speech_sec: float = 15.0,
         pre_roll_sec: float = 0.4,
+        device: str = None,
     ):
-        card_idx, card_id = find_usb_audio_card()
+        if device and ":" in device:
+            try:
+                card_idx = int(device.split(":", 1)[1].split(",", 1)[0])
+                id_path = f"/proc/asound/card{card_idx}/id"
+                card_id = open(id_path, "r", encoding="utf-8").read().strip() if os.path.exists(id_path) else device
+            except Exception:
+                card_idx, card_id = find_usb_audio_card()
+        else:
+            card_idx, card_id = find_usb_audio_card()
         if card_idx is None:
             raise RuntimeError("USB Audio 장치를 찾을 수 없습니다. 연결 상태를 확인하세요.")
 
@@ -94,7 +103,7 @@ class AlsaVadStreamer:
         set_capture_gain_optimal(card_idx, ratio=0.90)
 
         self.pcm = ctypes.c_void_p()
-        dev_str = f"plughw:{card_idx},0".encode()
+        dev_str = (device if device else f"plughw:{card_idx},0").encode()
         # 블로킹 모드(0) + 1.0초 버퍼(1000000 us)로 오디오 샘플 유실 방지
         err = asound.snd_pcm_open(ctypes.byref(self.pcm), dev_str, SND_PCM_STREAM_CAPTURE, 0)
         if err < 0:

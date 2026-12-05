@@ -65,7 +65,8 @@ DEFAULT_THRESHOLDS = {
 class AlsaAlertBeeper:
     """libasound.so.2 직접 호출을 통한 비차단(Non-blocking) 경보음 출력기"""
 
-    def __init__(self):
+    def __init__(self, playback_device: str = "plughw:1,0"):
+        self.playback_device = playback_device
         self.lib = None
         self.lock = threading.Lock()
         self.last_beep_at = 0.0
@@ -85,7 +86,7 @@ class AlsaAlertBeeper:
         except Exception:
             self.lib = None
 
-    def _tone_pcm(self, freq_hz: float, dur_sec: float, amp: float = 14000.0, sr: int = 16000) -> bytes:
+    def _tone_pcm(self, freq_hz: float, dur_sec: float, amp: float = 18000.0, sr: int = 48000, channels: int = 2) -> bytes:
         n = int(sr * dur_sec)
         fade = max(1, int(sr * 0.015))
         samples = []
@@ -95,9 +96,13 @@ class AlsaAlertBeeper:
                 env = i / fade
             elif i > n - fade:
                 env = (n - i) / fade
-            val = int(amp * env * math.sin(2.0 * math.pi * freq_hz * i / sr))
-            samples.append(max(-32767, min(32767, val)))
-        return struct.pack("<" + "h" * n, *samples)
+            val = int(amp * env * math.sin(2.0 * math.pi * freq_hz * i / sr)) if freq_hz > 0 else 0
+            val = max(-32767, min(32767, val))
+            if channels == 2:
+                samples.extend((val, val))
+            else:
+                samples.append(val)
+        return struct.pack("<" + "h" * len(samples), *samples)
 
     def play_alarm(self, event_type: str, enabled: bool = True, cooldown: float = 2.0):
         if not enabled or self.lib is None:
@@ -119,20 +124,21 @@ class AlsaAlertBeeper:
             if not self.lock.acquire(blocking=False):
                 return
             try:
-                for dev in (b"default", b"plughw:0,0"):
+                sr = 48000
+                channels = 2
+                for dev in (self.playback_device.encode(), b"plughw:1,0", b"default", b"plughw:0,0"):
                     pcm = ctypes.c_void_p()
-                    # SND_PCM_PLAYBACK=0, SND_PCM_NONBLOCK=1
-                    if self.lib.snd_pcm_open(ctypes.byref(pcm), dev, 0, 1) != 0:
+                    # SND_PCM_PLAYBACK=0, SND_PCM_BLOCKING=0 (완전 재생 보장)
+                    if self.lib.snd_pcm_open(ctypes.byref(pcm), dev, 0, 0) != 0:
                         continue
                     try:
-                        # format=2 (S16_LE), access=3 (RW_INTERLEAVED), channels=1, rate=16000
-                        if self.lib.snd_pcm_set_params(pcm, 2, 3, 1, 16000, 1, 250000) == 0:
+                        # format=2 (S16_LE), access=3 (RW_INTERLEAVED), channels=2, rate=48000
+                        if self.lib.snd_pcm_set_params(pcm, 2, 3, channels, sr, 1, 300000) == 0:
                             for freq, dur in seq:
-                                frames = int(16000 * dur)
-                                buf = self._tone_pcm(freq, dur, amp=0.0 if freq <= 0 else 15000.0)
+                                frames = int(sr * dur)
+                                buf = self._tone_pcm(freq, dur, amp=0.0 if freq <= 0 else 18000.0, sr=sr, channels=channels)
                                 self.lib.snd_pcm_writei(pcm, buf, frames)
-                                time.sleep(dur * 0.9)
-                            self.lib.snd_pcm_drop(pcm)
+                            self.lib.snd_pcm_drain(pcm)
                             break
                     finally:
                         self.lib.snd_pcm_close(pcm)
@@ -369,7 +375,9 @@ class ElevatorSafetyMonitor:
         self.running = True
         self.ai_enabled = True
         self.sound_enabled = True
-        self.beeper = AlsaAlertBeeper()
+        self.audio_capture_device = "plughw:1,0"
+        self.audio_playback_device = "plughw:1,0"
+        self.beeper = AlsaAlertBeeper(self.audio_playback_device)
         self.thresholds = dict(DEFAULT_THRESHOLDS)
         self._save_timer = None
         self.config_loaded = self._load_config()
@@ -419,6 +427,11 @@ class ElevatorSafetyMonitor:
                 data = json.load(f)
             if isinstance(data.get("sound_enabled"), bool):
                 self.sound_enabled = data["sound_enabled"]
+            if isinstance(data.get("audio_capture_device"), str) and data["audio_capture_device"]:
+                self.audio_capture_device = data["audio_capture_device"]
+            if isinstance(data.get("audio_playback_device"), str) and data["audio_playback_device"]:
+                self.audio_playback_device = data["audio_playback_device"]
+                self.beeper.playback_device = self.audio_playback_device
             saved_th = data.get("thresholds", {})
             if isinstance(saved_th, dict):
                 for k, default_v in DEFAULT_THRESHOLDS.items():
@@ -434,6 +447,8 @@ class ElevatorSafetyMonitor:
             with self.state_lock:
                 payload = {
                     "sound_enabled": bool(self.sound_enabled),
+                "audio_capture_device": self.audio_capture_device,
+                "audio_playback_device": self.audio_playback_device,
                     "thresholds": {k: round(float(v), 4) for k, v in self.thresholds.items()},
                     "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 }
@@ -1051,7 +1066,7 @@ class ElevatorSafetyMonitor:
 
         streamer = None
         try:
-            streamer = AlsaVadStreamer(sample_rate=16000, chunk_ms=80)
+            streamer = AlsaVadStreamer(sample_rate=16000, chunk_ms=80, device=self.audio_capture_device)
             streamer.start()
             thresh = streamer.calibrate_noise_floor(duration_sec=1.0)
             base = max(thresh / 3.0, 220.0)
