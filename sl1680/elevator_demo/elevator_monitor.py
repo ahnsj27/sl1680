@@ -8,6 +8,7 @@ SL1680 엘리베이터 안전 모니터링 실시간 멀티모달 엣지 AI 데�
 
 import collections
 import ctypes
+import faulthandler
 import glob
 import http.client
 import io
@@ -16,6 +17,7 @@ import math
 import os
 import queue
 import re
+import signal
 import struct
 import subprocess
 import threading
@@ -652,6 +654,8 @@ class ElevatorSafetyMonitor:
 
         self.frame_lock = threading.Lock()
         self.state_lock = threading.Lock()
+        self._ui_log_queue: queue.Queue = queue.Queue(maxsize=200)
+        self._ui_llm_queue: queue.Queue = queue.Queue(maxsize=20)
         self.font = ImageFont.load_default()
         self.photo = None
         try:
@@ -1144,26 +1148,29 @@ class ElevatorSafetyMonitor:
         ts = time.strftime("%H:%M:%S")
         line = f"[{ts}] {msg}\n"
         self.recent_logs.append(line.strip())
-        def _do():
-            if not self.running:
-                return
-            self.log_box.insert(tk.END, line)
-            self.log_box.see(tk.END)
-        self.root.after(0, _do)
+        if not self.running:
+            return
+        try:
+            self._ui_log_queue.put_nowait(line)
+        except queue.Full:
+            try:
+                self._ui_log_queue.get_nowait()
+                self._ui_log_queue.put_nowait(line)
+            except Exception:
+                pass
 
     def _set_llm_summary(self, text: str):
         self.llm_summary_text = text
-        def _do():
-            if not self.running:
-                return
-            if hasattr(self, "llm_summary_lbl"):
-                self.llm_summary_lbl.configure(text=text)
-            if hasattr(self, "llm_test_btn"):
-                if self.llm_busy:
-                    self.llm_test_btn.configure(text="분석 중...", state=tk.DISABLED, bg="#6e7781")
-                else:
-                    self.llm_test_btn.configure(text="LLM 요약 테스트", state=tk.NORMAL, bg="#0969da")
-        self.root.after(0, _do)
+        if not self.running:
+            return
+        try:
+            self._ui_llm_queue.put_nowait((text, bool(self.llm_busy)))
+        except queue.Full:
+            try:
+                self._ui_llm_queue.get_nowait()
+                self._ui_llm_queue.put_nowait((text, bool(self.llm_busy)))
+            except Exception:
+                pass
 
     def _query_local_llm(self, prompt_text: str) -> str:
         payload = json.dumps({
@@ -1352,8 +1359,9 @@ class ElevatorSafetyMonitor:
             "-movflags", "+faststart",
             tmp_mp4,
         ]
+        proc = None
         try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             assert proc.stdin is not None
             for raw in raw_frames:
                 proc.stdin.write(raw)
@@ -1363,7 +1371,12 @@ class ElevatorSafetyMonitor:
                 with open(tmp_mp4, "rb") as f:
                     return f.read()
         except Exception:
-            pass
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
         finally:
             try:
                 if os.path.exists(tmp_mp4):
@@ -1533,9 +1546,14 @@ class ElevatorSafetyMonitor:
                 continue
 
             t0 = time.time()
-            img = Image.frombytes("RGB", (WIDTH, HEIGHT), raw)
-            img.save(TMP_FRAME_PATH, format="JPEG", quality=85)
-            items = run_synap_pose(TMP_FRAME_PATH, POSE_CONF_THRESH)
+            try:
+                img = Image.frombytes("RGB", (WIDTH, HEIGHT), raw)
+                img.save(TMP_FRAME_PATH, format="JPEG", quality=85)
+                items = run_synap_pose(TMP_FRAME_PATH, POSE_CONF_THRESH)
+            except Exception as e:
+                self._append_log(f"[NPU] 추론 경고: {e}")
+                time.sleep(0.05)
+                continue
             dt_ms = (time.time() - t0) * 1000.0
 
             with self.state_lock:
@@ -1546,6 +1564,10 @@ class ElevatorSafetyMonitor:
                 for it in items
             ]
             now = time.time()
+
+            trigger_fall_detail = None
+            trigger_fight_detail = None
+            sound_on = self.sound_enabled
 
             with self.state_lock:
                 scream_active = now < self.scream_hold_until
@@ -1570,18 +1592,24 @@ class ElevatorSafetyMonitor:
                     self.fall_hold_until = now + 2.5
                     self.fall_detail = fall_persons[0]["fall_reason"]
                     if not was_active:
-                        self._append_log(f"[경보] 쓰러짐 감지! ({self.fall_detail})")
-                        self._capture_event_snapshots("FALL", self.fall_detail)
-                        self.beeper.play_alarm("FALL", enabled=self.sound_enabled)
+                        trigger_fall_detail = self.fall_detail
 
                 if is_fight:
                     was_active = now < self.fight_hold_until
                     self.fight_hold_until = now + 2.5
                     self.fight_detail = fight_reason
                     if not was_active:
-                        self._append_log(f"[경보] 다툼 감지! ({self.fight_detail})")
-                        self._capture_event_snapshots("FIGHT", self.fight_detail)
-                        self.beeper.play_alarm("FIGHT", enabled=self.sound_enabled)
+                        trigger_fight_detail = self.fight_detail
+
+            if trigger_fall_detail is not None:
+                self._append_log(f"[경보] 쓰러짐 감지! ({trigger_fall_detail})")
+                self._capture_event_snapshots("FALL", trigger_fall_detail)
+                self.beeper.play_alarm("FALL", enabled=sound_on)
+
+            if trigger_fight_detail is not None:
+                self._append_log(f"[경보] 다툼 감지! ({trigger_fight_detail})")
+                self._capture_event_snapshots("FIGHT", trigger_fight_detail)
+                self.beeper.play_alarm("FIGHT", enabled=sound_on)
 
     def _stt_worker(self):
         if SenseVoiceSTT is None:
@@ -1719,6 +1747,7 @@ class ElevatorSafetyMonitor:
                         chunk, self.baseline_rms, scream_mult=sm, scream_hf=shf
                     )
                     now = time.time()
+                    trigger_scream_detail = None
                     with self.state_lock:
                         self.current_rms = rms
                         self.high_freq_ratio = high_ratio
@@ -1733,9 +1762,11 @@ class ElevatorSafetyMonitor:
                             self.scream_hold_until = now + 2.5
                             self.scream_detail = f"비명음 RMS={rms:.0f}, 고주파={high_ratio*100:.0f}%, {peak_freq:.0f}Hz"
                             if not was_active:
-                                self._append_log(f"[경보] 비명/고성 감지! ({self.scream_detail})")
-                                self._capture_event_snapshots("SCREAM", self.scream_detail)
-                                self.beeper.play_alarm("SCREAM", enabled=self.sound_enabled)
+                                trigger_scream_detail = self.scream_detail
+                    if trigger_scream_detail is not None:
+                        self._append_log(f"[경보] 비명/고성 감지! ({trigger_scream_detail})")
+                        self._capture_event_snapshots("SCREAM", trigger_scream_detail)
+                        self.beeper.play_alarm("SCREAM", enabled=self.sound_enabled)
 
                     # 발화 구간 추출 후 SenseVoice STT 큐로 비동기 전달
                     is_voiced = rms >= vad_gate
@@ -1838,6 +1869,25 @@ class ElevatorSafetyMonitor:
     def _update_ui(self):
         if not self.running:
             return
+        while True:
+            try:
+                line = self._ui_log_queue.get_nowait()
+                self.log_box.insert(tk.END, line)
+                self.log_box.see(tk.END)
+            except queue.Empty:
+                break
+        while True:
+            try:
+                llm_txt, busy = self._ui_llm_queue.get_nowait()
+                if hasattr(self, "llm_summary_lbl"):
+                    self.llm_summary_lbl.configure(text=llm_txt)
+                if hasattr(self, "llm_test_btn"):
+                    if busy:
+                        self.llm_test_btn.configure(text="분석 중...", state=tk.DISABLED, bg="#6e7781")
+                    else:
+                        self.llm_test_btn.configure(text="LLM 요약 테스트", state=tk.NORMAL, bg="#0969da")
+            except queue.Empty:
+                break
         now = time.time()
         with self.frame_lock:
             raw = self.latest_frame
@@ -1930,6 +1980,11 @@ class ElevatorSafetyMonitor:
 
 
 def main():
+    faulthandler.enable()
+    try:
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+    except Exception:
+        pass
     os.environ.setdefault("DISPLAY", ":0")
     os.environ.setdefault("XAUTHORITY", "/home/debian/.Xauthority")
     root = tk.Tk()
