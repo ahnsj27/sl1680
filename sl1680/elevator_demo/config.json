@@ -8,7 +8,9 @@
     "scream_mult": 4.5,
     "scream_hf": 0.38,
     "fight_dist": 0.55,
-    "fight_score": 2.0
+    "fight_score": 2.0,
+    "loud_mult": 2.8,
+    "loud_rms_min": 900.0
   },
   "updated_at": "2026-12-12 10:53:59"
 }

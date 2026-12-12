@@ -66,6 +66,8 @@ DEFAULT_THRESHOLDS = {
     "scream_hf": 0.38,        # 1.2~4.5kHz 고주파 에너지 비율
     "fight_dist": 0.55,       # 인원 간 정규화 중심 거리
     "fight_score": 2.0,       # 다툼 복합 판별 점수 기준
+    "loud_mult": 2.8,         # 주변 고성/충격음 배경 소음 대비 배수
+    "loud_rms_min": 900.0,    # 주변 고성/충격음 최소 RMS 기준
 }
 
 
@@ -941,6 +943,7 @@ class ElevatorSafetyMonitor:
         box.pack(fill=tk.X, pady=(2, 6))
 
         self.tune_vars = {}
+        self.tune_lbls = {}
         specs = [
             ("fall_angle", "쓰러짐 각도(°)", 30.0, 80.0, 1.0, "{:.0f}°"),
             ("fall_aspect", "쓰러짐 가로비", 0.85, 1.80, 0.05, "{:.2f}"),
@@ -948,6 +951,8 @@ class ElevatorSafetyMonitor:
             ("scream_hf", "비명 고주파비", 0.20, 0.70, 0.02, "{:.2f}"),
             ("fight_dist", "다툼 근접거리", 0.30, 0.90, 0.05, "{:.2f}"),
             ("fight_score", "다툼 판별점수", 1.0, 3.5, 0.5, "{:.1f}"),
+            ("loud_mult", "충격음 배수", 1.5, 6.0, 0.1, "{:.1f}x"),
+            ("loud_rms_min", "충격음 최소RMS", 300.0, 2500.0, 50.0, "{:.0f}"),
         ]
 
         for row_idx, (key, label_txt, vmin, vmax, step, fmt) in enumerate(specs):
@@ -965,6 +970,7 @@ class ElevatorSafetyMonitor:
                 anchor="e",
             )
             val_lbl.grid(row=row_idx, column=2, sticky="e")
+            self.tune_lbls[key] = (val_lbl, fmt)
 
             def _on_slide(val_str, k=key, lbl=val_lbl, f=fmt):
                 v = float(val_str)
@@ -982,7 +988,8 @@ class ElevatorSafetyMonitor:
                 variable=var,
                 showvalue=False,
                 length=165,
-                sliderlength=14,
+                sliderlength=12,
+                width=10,
                 bg="#f6f8fa",
                 highlightthickness=0,
                 command=_on_slide,
@@ -999,7 +1006,7 @@ class ElevatorSafetyMonitor:
             font=("Sans", 8),
             pady=1,
         )
-        reset_btn.grid(row=len(specs), column=0, columnspan=3, sticky="e", pady=(3, 0))
+        reset_btn.grid(row=len(specs), column=0, columnspan=3, sticky="e", pady=(2, 0))
 
     def reset_thresholds(self):
         with self.state_lock:
@@ -1007,6 +1014,9 @@ class ElevatorSafetyMonitor:
         for k, v in DEFAULT_THRESHOLDS.items():
             if k in self.tune_vars:
                 self.tune_vars[k].set(v)
+            if k in self.tune_lbls:
+                lbl, fmt = self.tune_lbls[k]
+                lbl.configure(text=fmt.format(v))
         self._save_config()
         self._append_log("민감도 임계값을 기본값으로 복원하고 저장했습니다.")
 
@@ -1508,6 +1518,8 @@ class ElevatorSafetyMonitor:
                     with self.state_lock:
                         sm = self.thresholds["scream_mult"]
                         shf = self.thresholds["scream_hf"]
+                        lm = self.thresholds["loud_mult"]
+                        lrms = self.thresholds["loud_rms_min"]
                     is_scream, rms, high_ratio, peak_freq = analyze_scream_chunk(
                         chunk, self.baseline_rms, scream_mult=sm, scream_hf=shf
                     )
@@ -1518,7 +1530,7 @@ class ElevatorSafetyMonitor:
                         if not is_scream and rms < self.baseline_rms * 2.2:
                             self.baseline_rms = 0.96 * self.baseline_rms + 0.04 * max(rms, 180.0)
                         vad_gate = max(self.baseline_rms * 1.45, 220.0)
-                        loud_gate = max(self.baseline_rms * 2.8, 900.0)
+                        loud_gate = max(self.baseline_rms * lm, lrms)
                         if rms >= loud_gate:
                             self.loud_noise_hold_until = now + 2.5
                         if is_scream:
