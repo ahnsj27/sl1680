@@ -71,10 +71,18 @@ DEFAULT_THRESHOLDS = {
 }
 
 
+def detect_xvf3800_plughw(stream_type: str = "capture") -> str:
+    """현재 부팅 세션에서 XMOS XVF3800에 할당된 ALSA plughw:X,Y 번호를 동적으로 조회"""
+    for did, lbl in list_alsa_devices(stream_type):
+        if did != "auto" and ("xvf3800" in lbl.lower() or "processor" in lbl.lower()):
+            return did
+    return "plughw:1,0"
+
+
 class AlsaAlertBeeper:
     """libasound.so.2 직접 호출을 통한 비차단(Non-blocking) 경보음 출력기"""
 
-    def __init__(self, playback_device: str = "plughw:2,0"):
+    def __init__(self, playback_device: str = "auto"):
         self.playback_device = playback_device
         self.lib = None
         self.lock = threading.Lock()
@@ -135,7 +143,18 @@ class AlsaAlertBeeper:
             try:
                 sr = 48000
                 channels = 2
-                for dev in (self.playback_device.encode(), b"plughw:2,0", b"plughw:1,0", b"default", b"plughw:0,0"):
+                resolved_play = (
+                    detect_xvf3800_plughw("playback")
+                    if (not self.playback_device or self.playback_device == "auto")
+                    else self.playback_device
+                )
+                xvf_play = detect_xvf3800_plughw("playback")
+                candidates = []
+                for d in (resolved_play, xvf_play, "plughw:1,0", "plughw:2,0", "default", "plughw:0,0"):
+                    if d and d not in candidates:
+                        candidates.append(d)
+                for dev_str in candidates:
+                    dev = dev_str.encode()
                     pcm = ctypes.c_void_p()
                     # SND_PCM_PLAYBACK=0, SND_PCM_BLOCKING=0 (완전 재생 보장)
                     if self.lib.snd_pcm_open(ctypes.byref(pcm), dev, 0, 0) != 0:
@@ -185,9 +204,7 @@ def list_alsa_devices(stream_type: str = "capture") -> list[tuple[str, str]]:
     """ALSA 시스템에서 사용 가능한 녹음(capture) 또는 재생(playback) 장치 목록을 (plughw:X,Y, 표시명) 튜플 리스트로 반환"""
     flag = "-l"
     cmd = ["arecord", flag] if stream_type == "capture" else ["aplay", flag]
-    devices: list[tuple[str, str]] = []
-    if stream_type == "capture":
-        devices.append(("auto", "자동 감지 (XVF3800 우선)"))
+    devices: list[tuple[str, str]] = [("auto", "자동 감지 (XVF3800 우선)")]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
         if res.returncode == 0:
@@ -200,10 +217,8 @@ def list_alsa_devices(stream_type: str = "capture") -> list[tuple[str, str]]:
                     devices.append((dev_id, label))
     except Exception:
         pass
-    if not any(d[0] == "plughw:2,0" for d in devices):
-        devices.append(("plughw:2,0", "plughw:2,0 (XVF3800 Voice Processor)"))
-    if stream_type == "playback" and not any(d[0] == "plughw:1,0" for d in devices):
-        devices.append(("plughw:1,0", "plughw:1,0 (dolphin-asoc)"))
+    if not any("xvf3800" in d[1].lower() or "processor" in d[1].lower() for d in devices):
+        devices.append(("plughw:1,0", "plughw:1,0 (XVF3800 Voice Processor)"))
     return devices
 
 
@@ -599,7 +614,7 @@ class ElevatorSafetyMonitor:
         self.ai_enabled = True
         self.sound_enabled = True
         self.audio_capture_device = None
-        self.audio_playback_device = "plughw:2,0"
+        self.audio_playback_device = "auto"
         self.audio_restart_event = threading.Event()
         self.beeper = AlsaAlertBeeper(self.audio_playback_device)
         self.thresholds = dict(DEFAULT_THRESHOLDS)
@@ -645,6 +660,22 @@ class ElevatorSafetyMonitor:
         self.state_lock = threading.Lock()
         self.font = ImageFont.load_default()
         self.photo = None
+        self.events_path = os.path.join(SCRIPT_DIR, "events.jsonl")
+
+        from decoupled_alert_pipeline import DecoupledAlertController
+        self.alert_controller = DecoupledAlertController(
+            snapshot_dir=SNAPSHOT_DIR,
+            events_path=self.events_path,
+            reports_path=LLM_REPORTS_PATH,
+            after_delay_sec=0.7,
+            snapshot_cooldown_sec=4.0,
+            llm_cooldown_sec=15.0,
+            llm_timeout_sec=45.0,
+            max_tokens=160,
+            on_realtime_alert=self._on_decoupled_realtime_alert,
+            on_llm_report=self._on_decoupled_llm_report,
+            frame_provider=self._get_latest_jpeg_bytes,
+        )
 
         self._build_ui()
         self._start_pipelines()
@@ -658,9 +689,17 @@ class ElevatorSafetyMonitor:
             if isinstance(data.get("sound_enabled"), bool):
                 self.sound_enabled = data["sound_enabled"]
             if isinstance(data.get("audio_capture_device"), str) and data["audio_capture_device"]:
-                self.audio_capture_device = data["audio_capture_device"]
+                cap_val = data["audio_capture_device"]
+                # 이전에 저장된 plughw:X,Y가 현재 부팅에서 다른 장치를 가리키거나 존재하지 않으면 자동 감지로 폴백
+                valid_caps = {did for did, _ in list_alsa_devices("capture")}
+                if cap_val in valid_caps:
+                    self.audio_capture_device = None if cap_val == "auto" else cap_val
+                else:
+                    self.audio_capture_device = None
             if isinstance(data.get("audio_playback_device"), str) and data["audio_playback_device"]:
-                self.audio_playback_device = data["audio_playback_device"]
+                play_val = data["audio_playback_device"]
+                valid_plays = {did for did, _ in list_alsa_devices("playback")}
+                self.audio_playback_device = play_val if play_val in valid_plays else "auto"
                 self.beeper.playback_device = self.audio_playback_device
             saved_th = data.get("thresholds", {})
             if isinstance(saved_th, dict):
@@ -792,7 +831,7 @@ class ElevatorSafetyMonitor:
             self.capture_devices.append((cap_init_id, f"{cap_init_id} (사용자 지정)"))
         cap_init_label = next(lbl for did, lbl in self.capture_devices if did == cap_init_id)
 
-        play_init_id = self.audio_playback_device or "plughw:2,0"
+        play_init_id = self.audio_playback_device or "auto"
         if not any(d[0] == play_init_id for d in self.playback_devices):
             self.playback_devices.append((play_init_id, f"{play_init_id} (사용자 지정)"))
         play_init_label = next(lbl for did, lbl in self.playback_devices if did == play_init_id)
@@ -1053,7 +1092,7 @@ class ElevatorSafetyMonitor:
         self._append_log(f"[오디오] Record 장치 변경: {selected_label}")
 
     def _on_playback_device_change(self, selected_label: str):
-        dev_id = next((did for did, lbl in self.playback_devices if lbl == selected_label), "plughw:2,0")
+        dev_id = next((did for did, lbl in self.playback_devices if lbl == selected_label), "auto")
         if dev_id == self.audio_playback_device:
             return
         self.audio_playback_device = dev_id
@@ -1070,7 +1109,7 @@ class ElevatorSafetyMonitor:
             self.capture_devices.append((cap_id, f"{cap_id} (사용자 지정)"))
         cap_label = next(lbl for did, lbl in self.capture_devices if did == cap_id)
 
-        play_id = self.audio_playback_device or "plughw:2,0"
+        play_id = self.audio_playback_device or "auto"
         if not any(d[0] == play_id for d in self.playback_devices):
             self.playback_devices.append((play_id, f"{play_id} (사용자 지정)"))
         play_label = next(lbl for did, lbl in self.playback_devices if did == play_id)
@@ -1309,6 +1348,34 @@ class ElevatorSafetyMonitor:
                 self.ai_input_frame = raw
                 self.frame_ring.append((now, raw))
 
+    def _rgb_to_jpeg_bytes(self, raw_rgb: bytes | None) -> bytes | None:
+        if not raw_rgb:
+            return None
+        import io
+        buf = io.BytesIO()
+        Image.frombytes("RGB", (WIDTH, HEIGHT), raw_rgb).save(buf, format="JPEG", quality=90)
+        return buf.getvalue()
+
+    def _get_latest_jpeg_bytes(self) -> bytes | None:
+        if not self.running:
+            return None
+        with self.frame_lock:
+            raw = self.latest_frame
+        return self._rgb_to_jpeg_bytes(raw)
+
+    def _on_decoupled_realtime_alert(self, rec):
+        self._append_log(
+            f"[실시간 경보] {rec.event_type} ({rec.person_count}명) — {rec.detail} [id={rec.event_id}]"
+        )
+
+    def _on_decoupled_llm_report(self, report_item: dict):
+        ev = report_item.get("event_type", "")
+        dt = report_item.get("elapsed_sec", 0.0)
+        summary = report_item.get("summary", "")
+        header = f"[{time.strftime('%H:%M:%S')} | {ev} | {dt}s]"
+        self._set_llm_summary(f"{header}\n{summary}")
+        self._append_log(f"[LLM 요약] {summary.replace(chr(10), ' ')}")
+
     def _capture_event_snapshots(self, event_type: str, detail: str, cooldown: float = 4.0):
         now = time.time()
         last_t = self.last_snapshot_time.get(event_type, 0.0)
@@ -1321,6 +1388,20 @@ class ElevatorSafetyMonitor:
             curr_raw = self.latest_frame
 
         if curr_raw is None and not ring_copy:
+            return
+
+        if event_type != "MANUAL" and hasattr(self, "alert_controller"):
+            before_raw = ring_copy[0][1] if len(ring_copy) >= 10 else None
+            now_raw = curr_raw if curr_raw is not None else ring_copy[-1][1]
+            with self.state_lock:
+                person_cnt = len(self.latest_persons)
+            self.alert_controller.trigger_realtime_event(
+                event_type=event_type,
+                detail=detail,
+                person_count=person_cnt,
+                before_jpg=self._rgb_to_jpeg_bytes(before_raw),
+                now_jpg=self._rgb_to_jpeg_bytes(now_raw),
+            )
             return
 
         ts_str = time.strftime("%Y%m%d_%H%M%S")
@@ -1716,6 +1797,11 @@ class ElevatorSafetyMonitor:
             return
         self.running = False
         self.audio_restart_event.set()
+        if hasattr(self, "alert_controller"):
+            try:
+                self.alert_controller.stop()
+            except Exception:
+                pass
         if self._save_timer is not None:
             try:
                 self.root.after_cancel(self._save_timer)

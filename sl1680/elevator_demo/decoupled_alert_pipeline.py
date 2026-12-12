@@ -36,6 +36,7 @@ class DecoupledAlertController:
         llm_timeout_sec: float = 30.0,
         max_tokens: int = 128,
         on_realtime_alert: Callable[[AlertRecord], None] | None = None,
+        on_llm_report: Callable[[dict], None] | None = None,
         frame_provider: Callable[[], bytes | None] | None = None,
     ):
         self.snapshot_dir = snapshot_dir
@@ -47,6 +48,7 @@ class DecoupledAlertController:
         self.llm_timeout_sec = llm_timeout_sec
         self.max_tokens = max_tokens
         self.on_realtime_alert = on_realtime_alert
+        self.on_llm_report = on_llm_report
         self.frame_provider = frame_provider
 
         self.llm_url = f"http://{LLM_HOST}:{LLM_PORT}{LLM_ENDPOINT}"
@@ -288,20 +290,23 @@ class DecoupledAlertController:
                 with self._state_lock:
                     self._llm_busy = False
 
-            self._append_jsonl(
-                self.reports_path,
-                {
-                    "event_id": rec.event_id,
-                    "timestamp": rec.timestamp,
-                    "event_type": rec.event_type,
-                    "detail": rec.detail,
-                    "person_count": rec.person_count,
-                    "snapshots": rec.snapshots,
-                    "summary": summary,
-                    "elapsed_sec": elapsed_sec,
-                    "llm_status": status,
-                },
-            )
+            report_item = {
+                "event_id": rec.event_id,
+                "timestamp": rec.timestamp,
+                "event_type": rec.event_type,
+                "detail": rec.detail,
+                "person_count": rec.person_count,
+                "snapshots": rec.snapshots,
+                "summary": summary,
+                "elapsed_sec": elapsed_sec,
+                "llm_status": status,
+            }
+            self._append_jsonl(self.reports_path, report_item)
+            if self.on_llm_report:
+                try:
+                    self.on_llm_report(report_item)
+                except Exception:
+                    pass
 
     def stop(self) -> None:
         self._running.clear()
