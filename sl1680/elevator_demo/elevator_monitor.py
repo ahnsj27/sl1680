@@ -72,7 +72,7 @@ DEFAULT_THRESHOLDS = {
 class AlsaAlertBeeper:
     """libasound.so.2 직접 호출을 통한 비차단(Non-blocking) 경보음 출력기"""
 
-    def __init__(self, playback_device: str = "plughw:1,0"):
+    def __init__(self, playback_device: str = "plughw:2,0"):
         self.playback_device = playback_device
         self.lib = None
         self.lock = threading.Lock()
@@ -133,7 +133,7 @@ class AlsaAlertBeeper:
             try:
                 sr = 48000
                 channels = 2
-                for dev in (self.playback_device.encode(), b"plughw:1,0", b"default", b"plughw:0,0"):
+                for dev in (self.playback_device.encode(), b"plughw:2,0", b"plughw:1,0", b"default", b"plughw:0,0"):
                     pcm = ctypes.c_void_p()
                     # SND_PCM_PLAYBACK=0, SND_PCM_BLOCKING=0 (완전 재생 보장)
                     if self.lib.snd_pcm_open(ctypes.byref(pcm), dev, 0, 0) != 0:
@@ -177,6 +177,32 @@ def find_usb_camera() -> str:
         except OSError:
             continue
     return "/dev/video4"
+
+
+def list_alsa_devices(stream_type: str = "capture") -> list[tuple[str, str]]:
+    """ALSA 시스템에서 사용 가능한 녹음(capture) 또는 재생(playback) 장치 목록을 (plughw:X,Y, 표시명) 튜플 리스트로 반환"""
+    flag = "-l"
+    cmd = ["arecord", flag] if stream_type == "capture" else ["aplay", flag]
+    devices: list[tuple[str, str]] = []
+    if stream_type == "capture":
+        devices.append(("auto", "자동 감지 (XVF3800 우선)"))
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                m = re.match(r"^card\s+(\d+):\s+([^\[]+)\[([^\]]+)\],\s+device\s+(\d+):\s+([^\[]+)", line.strip())
+                if m:
+                    c_idx, c_short, c_long, d_idx, d_name = m.groups()
+                    dev_id = f"plughw:{c_idx},{d_idx}"
+                    label = f"{dev_id} ({c_long.strip()} - {d_name.strip()})"
+                    devices.append((dev_id, label))
+    except Exception:
+        pass
+    if not any(d[0] == "plughw:2,0" for d in devices):
+        devices.append(("plughw:2,0", "plughw:2,0 (XVF3800 Voice Processor)"))
+    if stream_type == "playback" and not any(d[0] == "plughw:1,0" for d in devices):
+        devices.append(("plughw:1,0", "plughw:1,0 (dolphin-asoc)"))
+    return devices
 
 
 def run_synap_pose(image_path: str, score_thresh: float = POSE_CONF_THRESH) -> list[dict]:
@@ -281,10 +307,12 @@ def analyze_fight(
     persons: list[dict],
     prev_centers: list[tuple[float, float]],
     scream_active: bool,
+    loud_noise_active: bool = False,
+    hostile_keyword: str = "",
     fight_dist: float = 0.55,
     fight_score: float = 2.0,
 ) -> tuple[bool, str]:
-    """2인 이상 근접 + 바운딩박스 중첩/급격한 움직임 + 공격 자세/고성(비명) 결합 판별"""
+    """2인 이상 근접 + 바운딩박스 중첩/급격한 움직임 + 공격 자세 + 주변 노이즈(고성/충격음) + 욕설/폭언 결합 판별"""
     if len(persons) < 2:
         return False, ""
 
@@ -298,8 +326,9 @@ def analyze_fight(
             avg_diag = max((p1["diag"] + p2["diag"]) * 0.5, 1.0)
             norm_dist = dist / avg_diag
 
-            # 근접도 점수 (중심이 박스 대각선의 fight_dist 배 이내로 밀착)
-            close_contact = norm_dist < fight_dist or iou > 0.12
+            # 근접도 점수 (중심이 박스 대각선의 fight_dist 배 이내로 밀착, 또는 욕설/폭언 동반 시 약간 넓은 거리도 허용)
+            effective_dist = fight_dist * (1.25 if hostile_keyword else 1.0)
+            close_contact = norm_dist < effective_dist or iou > 0.12
             if not close_contact:
                 continue
 
@@ -308,7 +337,7 @@ def analyze_fight(
             if iou > 0.15:
                 score += 1.5
                 reasons.append(f"신체접촉(IoU={iou:.2f})")
-            elif norm_dist < fight_dist:
+            elif norm_dist < effective_dist:
                 score += 1.0
                 reasons.append(f"초근접({norm_dist:.2f})")
 
@@ -319,6 +348,13 @@ def analyze_fight(
             if scream_active:
                 score += 1.5
                 reasons.append("고성/비명동반")
+            elif loud_noise_active:
+                score += 1.0
+                reasons.append("주변고성/충격음")
+
+            if hostile_keyword:
+                score += 1.5
+                reasons.append(f"욕설/폭언('{hostile_keyword}')")
 
             # 이전 프레임 대비 급격한 중심 이동량
             if prev_centers:
@@ -472,6 +508,67 @@ def match_distress_keyword(text: str) -> str | None:
     return None
 
 
+HOSTILE_KEYWORDS = [
+    # 한국어 욕설·폭언·시비·위협 표현
+    "씨발",
+    "시발",
+    "개새끼",
+    "새끼야",
+    "이새끼",
+    "병신",
+    "미친놈",
+    "미친년",
+    "미쳤어",
+    "미쳤냐",
+    "지랄",
+    "존나",
+    "좆",
+    "닥쳐",
+    "꺼져",
+    "죽을래",
+    "죽여버",
+    "죽인다",
+    "패버려",
+    "처맞을",
+    "맞을래",
+    "때려",
+    "치지마",
+    "밀지마",
+    "놓으라고",
+    "놔라",
+    "왜때려",
+    "싸우지마",
+    "건드리지마",
+    "시비",
+    "협박",
+    # 영어 욕설·폭언 표현
+    "fuck",
+    "fucking",
+    "shit",
+    "bitch",
+    "asshole",
+    "bastard",
+    "shut up",
+    "kill you",
+]
+
+
+def match_hostile_keyword(text: str) -> str | None:
+    """인식된 발화에서 다툼·폭행과 연관된 욕설·폭언·시비 표현을 탐지"""
+    raw_lower = text.strip().lower()
+    cleaned = re.sub(r"[^\w가-힣a-zA-Z0-9]", "", raw_lower)
+    if not cleaned:
+        return None
+    for kw in HOSTILE_KEYWORDS:
+        if re.fullmatch(r"[a-z0-9 ]+", kw):
+            if re.search(rf"\b{re.escape(kw)}\b", raw_lower):
+                return kw
+        kw_norm = re.sub(r"[^\w가-힣a-zA-Z0-9]", "", kw).lower()
+        if kw_norm and kw_norm in cleaned:
+            return kw
+    return None
+
+
 class ElevatorSafetyMonitor:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -492,7 +589,8 @@ class ElevatorSafetyMonitor:
         self.ai_enabled = True
         self.sound_enabled = True
         self.audio_capture_device = None
-        self.audio_playback_device = "plughw:1,0"
+        self.audio_playback_device = "plughw:2,0"
+        self.audio_restart_event = threading.Event()
         self.beeper = AlsaAlertBeeper(self.audio_playback_device)
         self.thresholds = dict(DEFAULT_THRESHOLDS)
         self._save_timer = None
@@ -512,6 +610,9 @@ class ElevatorSafetyMonitor:
         self.fall_hold_until = 0.0
         self.fight_hold_until = 0.0
         self.scream_hold_until = 0.0
+        self.loud_noise_hold_until = 0.0
+        self.hostile_hold_until = 0.0
+        self.hostile_keyword = ""
         self.fall_detail = ""
         self.fight_detail = ""
         self.scream_detail = ""
@@ -668,6 +769,79 @@ class ElevatorSafetyMonitor:
             padx=12,
         )
         self.quit_btn.pack(side=tk.RIGHT)
+
+        # 좌측 하단: Record(마이크) / Play(스피커) 오디오 디바이스 선택 메뉴
+        audio_sel_bar = tk.Frame(left_panel, bg="#181a1f", pady=4, padx=8)
+        audio_sel_bar.pack(side=tk.BOTTOM, fill=tk.X, padx=8, pady=(0, 4))
+
+        self.capture_devices = list_alsa_devices("capture")
+        self.playback_devices = list_alsa_devices("playback")
+
+        cap_init_id = self.audio_capture_device if self.audio_capture_device else "auto"
+        if not any(d[0] == cap_init_id for d in self.capture_devices):
+            self.capture_devices.append((cap_init_id, f"{cap_init_id} (사용자 지정)"))
+        cap_init_label = next(lbl for did, lbl in self.capture_devices if did == cap_init_id)
+
+        play_init_id = self.audio_playback_device or "plughw:2,0"
+        if not any(d[0] == play_init_id for d in self.playback_devices):
+            self.playback_devices.append((play_init_id, f"{play_init_id} (사용자 지정)"))
+        play_init_label = next(lbl for did, lbl in self.playback_devices if did == play_init_id)
+
+        tk.Label(audio_sel_bar, text="Record:", font=("Sans", 9, "bold"), bg="#181a1f", fg="#8b949e").pack(side=tk.LEFT)
+        self.cap_dev_var = tk.StringVar(value=cap_init_label)
+        self.cap_menu = tk.OptionMenu(
+            audio_sel_bar,
+            self.cap_dev_var,
+            *[lbl for _, lbl in self.capture_devices],
+            command=self._on_capture_device_change,
+        )
+        self.cap_menu.configure(
+            font=("Sans", 8),
+            bg="#2d333b",
+            fg="white",
+            activebackground="#444c56",
+            activeforeground="white",
+            highlightthickness=0,
+            bd=1,
+            width=26,
+            anchor="w",
+        )
+        self.cap_menu["menu"].configure(font=("Sans", 8), bg="#2d333b", fg="white")
+        self.cap_menu.pack(side=tk.LEFT, padx=(4, 10))
+
+        tk.Label(audio_sel_bar, text="Play:", font=("Sans", 9, "bold"), bg="#181a1f", fg="#8b949e").pack(side=tk.LEFT)
+        self.play_dev_var = tk.StringVar(value=play_init_label)
+        self.play_menu = tk.OptionMenu(
+            audio_sel_bar,
+            self.play_dev_var,
+            *[lbl for _, lbl in self.playback_devices],
+            command=self._on_playback_device_change,
+        )
+        self.play_menu.configure(
+            font=("Sans", 8),
+            bg="#2d333b",
+            fg="white",
+            activebackground="#444c56",
+            activeforeground="white",
+            highlightthickness=0,
+            bd=1,
+            width=26,
+            anchor="w",
+        )
+        self.play_menu["menu"].configure(font=("Sans", 8), bg="#2d333b", fg="white")
+        self.play_menu.pack(side=tk.LEFT, padx=(4, 6))
+
+        self.refresh_audio_btn = tk.Button(
+            audio_sel_bar,
+            text="새로고침",
+            command=self._refresh_audio_menus,
+            bg="#30363d",
+            fg="#c9d1d9",
+            font=("Sans", 8),
+            padx=6,
+            pady=1,
+        )
+        self.refresh_audio_btn.pack(side=tk.RIGHT)
 
         # 우측: 3대 이상징후 상태 카드 + 민감도 조절 + 이벤트 로그
         right_panel = tk.Frame(main_frame, width=380, bg="#f6f8fa", padx=10, pady=5)
@@ -847,8 +1021,54 @@ class ElevatorSafetyMonitor:
         self._save_config()
 
     def test_alarm_sound(self):
-        self._append_log("스피커 경고음 테스트 출력")
+        self._append_log(f"스피커 경고음 테스트 출력 ({self.audio_playback_device})")
         self.beeper.play_alarm("TEST", enabled=True, cooldown=0.3)
+
+    def _on_capture_device_change(self, selected_label: str):
+        dev_id = next((did for did, lbl in self.capture_devices if lbl == selected_label), "auto")
+        new_cap = None if dev_id == "auto" else dev_id
+        if new_cap == self.audio_capture_device:
+            return
+        self.audio_capture_device = new_cap
+        self.audio_restart_event.set()
+        self._save_config()
+        self._append_log(f"[오디오] Record 장치 변경: {selected_label}")
+
+    def _on_playback_device_change(self, selected_label: str):
+        dev_id = next((did for did, lbl in self.playback_devices if lbl == selected_label), "plughw:2,0")
+        if dev_id == self.audio_playback_device:
+            return
+        self.audio_playback_device = dev_id
+        self.beeper.playback_device = dev_id
+        self._save_config()
+        self._append_log(f"[오디오] Play 장치 변경: {selected_label}")
+
+    def _refresh_audio_menus(self):
+        self.capture_devices = list_alsa_devices("capture")
+        self.playback_devices = list_alsa_devices("playback")
+
+        cap_id = self.audio_capture_device if self.audio_capture_device else "auto"
+        if not any(d[0] == cap_id for d in self.capture_devices):
+            self.capture_devices.append((cap_id, f"{cap_id} (사용자 지정)"))
+        cap_label = next(lbl for did, lbl in self.capture_devices if did == cap_id)
+
+        play_id = self.audio_playback_device or "plughw:2,0"
+        if not any(d[0] == play_id for d in self.playback_devices):
+            self.playback_devices.append((play_id, f"{play_id} (사용자 지정)"))
+        play_label = next(lbl for did, lbl in self.playback_devices if did == play_id)
+
+        cap_menu = self.cap_menu["menu"]
+        cap_menu.delete(0, "end")
+        for _, lbl in self.capture_devices:
+            cap_menu.add_command(label=lbl, command=lambda v=lbl: (self.cap_dev_var.set(v), self._on_capture_device_change(v)))
+        self.cap_dev_var.set(cap_label)
+
+        play_menu = self.play_menu["menu"]
+        play_menu.delete(0, "end")
+        for _, lbl in self.playback_devices:
+            play_menu.add_command(label=lbl, command=lambda v=lbl: (self.play_dev_var.set(v), self._on_playback_device_change(v)))
+        self.play_dev_var.set(play_label)
+        self._append_log("[오디오] Record / Play 디바이스 목록을 새로고침했습니다.")
 
     def _make_status_card(self, parent: tk.Widget, title: str, initial_state: str) -> dict:
         frame = tk.Frame(parent, bg="#ffffff", relief=tk.RIDGE, bd=1, padx=8, pady=4)
@@ -1148,10 +1368,14 @@ class ElevatorSafetyMonitor:
 
             with self.state_lock:
                 scream_active = now < self.scream_hold_until
+                loud_noise_active = now < self.loud_noise_hold_until
+                hostile_kw = self.hostile_keyword if now < self.hostile_hold_until else ""
                 is_fight, fight_reason = analyze_fight(
                     persons,
                     self.prev_centers,
                     scream_active,
+                    loud_noise_active=loud_noise_active,
+                    hostile_keyword=hostile_kw,
                     fight_dist=th["fight_dist"],
                     fight_score=th["fight_score"],
                 )
@@ -1213,6 +1437,7 @@ class ElevatorSafetyMonitor:
                     continue
 
                 kw = match_distress_keyword(text)
+                h_kw = match_hostile_keyword(text)
                 now = time.time()
                 with self.state_lock:
                     self.last_stt_text = text[:24]
@@ -1223,11 +1448,21 @@ class ElevatorSafetyMonitor:
                     else:
                         was_active = True
 
+                    if h_kw is not None:
+                        was_hostile = now < self.hostile_hold_until
+                        self.hostile_hold_until = now + 3.5
+                        self.hostile_keyword = h_kw
+                    else:
+                        was_hostile = True
+
                 if kw is not None:
                     if not was_active:
                         self._append_log(f"[경보] 구조요청 음성 감지! 키워드='{kw}' / 인식문장=\"{text}\"")
                         self._capture_event_snapshots("SCREAM", f"구조요청('{kw}'): {text}")
                         self.beeper.play_alarm("SCREAM", enabled=self.sound_enabled)
+                elif h_kw is not None:
+                    if not was_hostile:
+                        self._append_log(f"[다툼단서] 욕설/폭언 감지! 키워드='{h_kw}' / 인식문장=\"{text}\"")
                 else:
                     self._append_log(f"[STT] 발화: \"{text}\" ({res.get('infer_ms', 0)}ms)")
             except Exception as e:
@@ -1240,99 +1475,108 @@ class ElevatorSafetyMonitor:
             self._append_log("[오디오] AlsaVadStreamer 임포트 실패 (비전 전용 모드)")
             return
 
-        streamer = None
-        try:
-            streamer = AlsaVadStreamer(sample_rate=16000, chunk_ms=80, device=self.audio_capture_device)
-            streamer.start()
-            thresh = streamer.calibrate_noise_floor(duration_sec=1.0)
-            base = max(thresh / 3.0, 220.0)
-            with self.state_lock:
-                self.baseline_rms = base
-                self.audio_status = f"card {streamer.card_idx} ({streamer.card_id}) 활성"
-            self._append_log(f"[오디오] USB 마이크 연결 완료 (기준 RMS={base:.0f})")
-
-            # VAD 발화 버퍼링 상태 (stt_npu_demo와 동일한 80ms 청크 기반 구조요청 발화 추출)
-            pre_roll = collections.deque(maxlen=5)  # 0.4s
-            speech_chunks: list[np.ndarray] = []
-            in_speech = False
-            silence_chunks = 0
-            voiced_chunks = 0
-            collected_samples = 0
-            min_speech_samples = int(16000 * 0.5)
-            max_speech_samples = int(16000 * 6.0)
-            silence_limit_chunks = 8  # 0.64s 무음 시 발화 종료 후 STT 전달
-
-            while self.running:
-                chunk = streamer.read_chunk()
-                if chunk is None:
-                    continue
+        while self.running:
+            self.audio_restart_event.clear()
+            streamer = None
+            try:
                 with self.state_lock:
-                    sm = self.thresholds["scream_mult"]
-                    shf = self.thresholds["scream_hf"]
-                is_scream, rms, high_ratio, peak_freq = analyze_scream_chunk(
-                    chunk, self.baseline_rms, scream_mult=sm, scream_hf=shf
-                )
-                now = time.time()
+                    self.audio_status = "마이크 연결 중..."
+                streamer = AlsaVadStreamer(sample_rate=16000, chunk_ms=80, device=self.audio_capture_device)
+                streamer.start()
+                thresh = streamer.calibrate_noise_floor(duration_sec=1.0)
+                base = max(thresh / 3.0, 220.0)
                 with self.state_lock:
-                    self.current_rms = rms
-                    self.high_freq_ratio = high_ratio
-                    if not is_scream and rms < self.baseline_rms * 2.2:
-                        self.baseline_rms = 0.96 * self.baseline_rms + 0.04 * max(rms, 180.0)
-                    vad_gate = max(self.baseline_rms * 1.45, 220.0)
-                    if is_scream:
-                        was_active = now < self.scream_hold_until
-                        self.scream_hold_until = now + 2.5
-                        self.scream_detail = f"비명음 RMS={rms:.0f}, 고주파={high_ratio*100:.0f}%, {peak_freq:.0f}Hz"
-                        if not was_active:
-                            self._append_log(f"[경보] 비명/고성 감지! ({self.scream_detail})")
-                            self._capture_event_snapshots("SCREAM", self.scream_detail)
-                            self.beeper.play_alarm("SCREAM", enabled=self.sound_enabled)
+                    self.baseline_rms = base
+                    self.audio_status = f"card {streamer.card_idx} ({streamer.card_id}) 활성"
+                self._append_log(f"[오디오] Record 장치 연결 완료: plughw:{streamer.card_idx},0 ({streamer.card_id}, 기준 RMS={base:.0f})")
 
-                # 발화 구간 추출 후 SenseVoice STT 큐로 비동기 전달
-                is_voiced = rms >= vad_gate
-                if not in_speech:
-                    pre_roll.append(chunk)
-                    if is_voiced:
-                        in_speech = True
-                        silence_chunks = 0
-                        voiced_chunks = 1
-                        speech_chunks = list(pre_roll)
-                        collected_samples = sum(len(c) for c in speech_chunks)
-                        pre_roll.clear()
-                else:
-                    speech_chunks.append(chunk)
-                    collected_samples += len(chunk)
-                    if is_voiced:
-                        silence_chunks = 0
-                        voiced_chunks += 1
+                # VAD 발화 버퍼링 상태 (stt_npu_demo와 동일한 80ms 청크 기반 구조요청 발화 추출)
+                pre_roll = collections.deque(maxlen=5)  # 0.4s
+                speech_chunks: list[np.ndarray] = []
+                in_speech = False
+                silence_chunks = 0
+                voiced_chunks = 0
+                collected_samples = 0
+                min_speech_samples = int(16000 * 0.5)
+                max_speech_samples = int(16000 * 6.0)
+                silence_limit_chunks = 8  # 0.64s 무음 시 발화 종료 후 STT 전달
+
+                while self.running and not self.audio_restart_event.is_set():
+                    chunk = streamer.read_chunk()
+                    if chunk is None:
+                        continue
+                    with self.state_lock:
+                        sm = self.thresholds["scream_mult"]
+                        shf = self.thresholds["scream_hf"]
+                    is_scream, rms, high_ratio, peak_freq = analyze_scream_chunk(
+                        chunk, self.baseline_rms, scream_mult=sm, scream_hf=shf
+                    )
+                    now = time.time()
+                    with self.state_lock:
+                        self.current_rms = rms
+                        self.high_freq_ratio = high_ratio
+                        if not is_scream and rms < self.baseline_rms * 2.2:
+                            self.baseline_rms = 0.96 * self.baseline_rms + 0.04 * max(rms, 180.0)
+                        vad_gate = max(self.baseline_rms * 1.45, 220.0)
+                        loud_gate = max(self.baseline_rms * 2.8, 900.0)
+                        if rms >= loud_gate:
+                            self.loud_noise_hold_until = now + 2.5
+                        if is_scream:
+                            was_active = now < self.scream_hold_until
+                            self.scream_hold_until = now + 2.5
+                            self.scream_detail = f"비명음 RMS={rms:.0f}, 고주파={high_ratio*100:.0f}%, {peak_freq:.0f}Hz"
+                            if not was_active:
+                                self._append_log(f"[경보] 비명/고성 감지! ({self.scream_detail})")
+                                self._capture_event_snapshots("SCREAM", self.scream_detail)
+                                self.beeper.play_alarm("SCREAM", enabled=self.sound_enabled)
+
+                    # 발화 구간 추출 후 SenseVoice STT 큐로 비동기 전달
+                    is_voiced = rms >= vad_gate
+                    if not in_speech:
+                        pre_roll.append(chunk)
+                        if is_voiced:
+                            in_speech = True
+                            silence_chunks = 0
+                            voiced_chunks = 1
+                            speech_chunks = list(pre_roll)
+                            collected_samples = sum(len(c) for c in speech_chunks)
+                            pre_roll.clear()
                     else:
-                        silence_chunks += 1
+                        speech_chunks.append(chunk)
+                        collected_samples += len(chunk)
+                        if is_voiced:
+                            silence_chunks = 0
+                            voiced_chunks += 1
+                        else:
+                            silence_chunks += 1
 
-                    if silence_chunks >= silence_limit_chunks or collected_samples >= max_speech_samples:
-                        in_speech = False
-                        if collected_samples >= min_speech_samples and voiced_chunks >= 3:
-                            pcm_i16 = np.concatenate(speech_chunks)
-                            audio_f32 = pcm_i16.astype(np.float32) / 32768.0
-                            if self.stt_queue.full():
+                        if silence_chunks >= silence_limit_chunks or collected_samples >= max_speech_samples:
+                            in_speech = False
+                            if collected_samples >= min_speech_samples and voiced_chunks >= 3:
+                                pcm_i16 = np.concatenate(speech_chunks)
+                                audio_f32 = pcm_i16.astype(np.float32) / 32768.0
+                                if self.stt_queue.full():
+                                    try:
+                                        self.stt_queue.get_nowait()
+                                    except queue.Empty:
+                                        pass
                                 try:
-                                    self.stt_queue.get_nowait()
-                                except queue.Empty:
+                                    self.stt_queue.put_nowait(audio_f32)
+                                except queue.Full:
                                     pass
-                            try:
-                                self.stt_queue.put_nowait(audio_f32)
-                            except queue.Full:
-                                pass
-                        speech_chunks.clear()
-                        collected_samples = 0
-                        silence_chunks = 0
-                        voiced_chunks = 0
-        except Exception as e:
-            with self.state_lock:
-                self.audio_status = f"마이크 오류: {e}"
-            self._append_log(f"[오디오] 경고: {e}")
-        finally:
-            if streamer is not None:
-                streamer.close()
+                            speech_chunks.clear()
+                            collected_samples = 0
+                            silence_chunks = 0
+                            voiced_chunks = 0
+            except Exception as e:
+                with self.state_lock:
+                    self.audio_status = f"마이크 오류: {e}"
+                self._append_log(f"[오디오] 경고: {e}")
+                if self.running and not self.audio_restart_event.is_set():
+                    self.audio_restart_event.wait(timeout=2.0)
+            finally:
+                if streamer is not None:
+                    streamer.close()
 
 
     def _draw_overlays(self, img: Image.Image, persons: list[dict], fight_active: bool) -> Image.Image:
@@ -1451,6 +1695,7 @@ class ElevatorSafetyMonitor:
         if not self.running:
             return
         self.running = False
+        self.audio_restart_event.set()
         if self._save_timer is not None:
             try:
                 self.root.after_cancel(self._save_timer)
