@@ -66,6 +66,15 @@ class SttWindow:
         )
         self.status_label.pack(fill=tk.X, padx=12, pady=(0, 6))
 
+        self.device_label = tk.Label(
+            root,
+            text=f"오디오 입력 장치: {args.device if args.device else '자동 감지 (XVF3800 우선)'}",
+            font=("Sans", 9),
+            fg="#57606a",
+            anchor="w",
+        )
+        self.device_label.pack(fill=tk.X, padx=12, pady=(0, 6))
+
         btn_frame = tk.Frame(root)
         btn_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=12, pady=(0, 12))
 
@@ -256,10 +265,15 @@ class SttWindow:
                     chunk_ms=80,
                     silence_duration_sec=sil,
                     min_speech_sec=mins,
+                    device=self.args.device,
                 )
                 with self.vad_lock:
                     self.vad = vad
                 vad.start()
+                self.msg_queue.put((
+                    "device",
+                    f"오디오 입력 장치: plughw:{vad.card_idx},0 ({vad.card_id})",
+                ))
 
                 try:
                     if self.calibrated_threshold is not None:
@@ -319,6 +333,8 @@ class SttWindow:
             if kind == "status":
                 msg, color = payload
                 self.status_label.configure(text=msg, fg=color)
+            elif kind == "device":
+                self.device_label.configure(text=payload[0])
             elif kind in ("meta", "result", "error"):
                 self._append_text(payload[0], kind)
         self.root.after(100, self._poll_queue)
@@ -338,6 +354,7 @@ def main():
     parser = argparse.ArgumentParser(description="SL1680 SenseVoice Small 실시간 STT 데모")
     parser.add_argument("--model-dir", type=str, default=default_model, help="SenseVoice 모델 디렉터리 경로")
     parser.add_argument("--lang", type=str, default="ko", help="인식 언어 코드 (ko, en, ja, zh, yue, ''=자동)")
+    parser.add_argument("--device", type=str, default=None, help="ALSA 캡처 장치 (예: plughw:2,0, None=XVF3800 우선 자동 선택)")
     parser.add_argument("--threshold", type=float, default=0.0, help="고정 VAD RMS 임계값 (0=자동 캘리브레이션)")
     parser.add_argument("--silence-sec", type=float, default=0.8, help="VAD 무음 종료 시간(초)")
     parser.add_argument("--min-speech-sec", type=float, default=0.6, help="VAD 최소 발화 시간(초)")

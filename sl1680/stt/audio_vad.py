@@ -17,13 +17,25 @@ SND_PCM_ACCESS_RW_INTERLEAVED = 3
 
 
 def find_usb_audio_card():
+    usb_cards = []
     for card_dir in sorted(glob.glob("/proc/asound/card*")):
         if os.path.exists(os.path.join(card_dir, "usbid")):
             card_num = int(os.path.basename(card_dir).replace("card", ""))
             with open(os.path.join(card_dir, "id"), "r", encoding="utf-8") as f:
                 card_id = f.read().strip()
+            with open(os.path.join(card_dir, "usbid"), "r", encoding="utf-8") as f:
+                usbid = f.read().strip().lower()
+            usb_cards.append((card_num, card_id, usbid))
+
+    if not usb_cards:
+        return None, None
+
+    # XMOS XVF3800 (VID 20b1 또는 id 'Processor') 우선 선택
+    for card_num, card_id, usbid in usb_cards:
+        if usbid.startswith("20b1:") or "processor" in card_id.lower() or "xvf3800" in card_id.lower():
             return card_num, card_id
-    return None, None
+
+    return usb_cards[0][0], usb_cards[0][1]
 
 
 def set_capture_gain_optimal(card_idx: int, ratio: float = 0.90):
