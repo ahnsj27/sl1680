@@ -141,10 +141,33 @@ class EventLlmReporter:
 
     @staticmethod
     def _extract_summary(raw_body: str) -> str:
+        text = raw_body.strip()
+        if not text:
+            return "빈 응답"
+
+        # SSE 스트림(data: {"delta": "..."}) 형태가 반환된 경우 delta 조각을 이어 붙임
+        if "data:" in text:
+            deltas: list[str] = []
+            for line in text.splitlines():
+                line = line.strip()
+                if not line.startswith("data:"):
+                    continue
+                payload_str = line[5:].strip()
+                if not payload_str or payload_str == "[DONE]":
+                    continue
+                try:
+                    item = json.loads(payload_str)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(item, dict) and isinstance(item.get("delta"), str):
+                    deltas.append(item["delta"])
+            if deltas:
+                return "".join(deltas).strip()
+
         try:
-            data = json.loads(raw_body)
+            data = json.loads(text)
         except json.JSONDecodeError:
-            return raw_body.strip() or "빈 응답"
+            return text
 
         if isinstance(data, dict):
             msg = data.get("message")
