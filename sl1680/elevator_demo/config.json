@@ -1,7 +1,7 @@
 {
   "sound_enabled": true,
-  "audio_capture_device": "plughw:2,0",
-  "audio_playback_device": "plughw:2,0",
+  "audio_capture_device": "auto",
+  "audio_playback_device": "auto",
   "thresholds": {
     "fall_aspect": 1.18,
     "fall_angle": 52.0,
@@ -12,5 +12,5 @@
     "loud_mult": 2.8,
     "loud_rms_min": 900.0
   },
-  "updated_at": "2026-12-12 10:53:59"
+  "updated_at": "2026-12-12 11:15:29"
 }
