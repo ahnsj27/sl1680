@@ -781,10 +781,11 @@ class ElevatorSafetyMonitor:
                     ),
                 },
                 {"role": "user", "content": prompt_text},
-            ]
+            ],
+            "max_tokens": 160,
         }, ensure_ascii=False).encode("utf-8")
 
-        conn = http.client.HTTPConnection(LLM_HOST, LLM_PORT, timeout=18)
+        conn = http.client.HTTPConnection(LLM_HOST, LLM_PORT, timeout=45)
         try:
             conn.request("POST", LLM_ENDPOINT, body=payload, headers={"Content-Type": "application/json"})
             resp = conn.getresponse()

@@ -179,10 +179,11 @@ class Handler(BaseHTTPRequestHandler):
 
         t0 = time.time()
         tokens = 0
+        max_tokens = int(data.get("max_tokens", 512))
         with llm_lock:
             for chunk in llm.create_chat_completion(
                 messages=messages,
-                max_tokens=512,
+                max_tokens=max_tokens,
                 temperature=0.7,
                 stream=True,
             ):
