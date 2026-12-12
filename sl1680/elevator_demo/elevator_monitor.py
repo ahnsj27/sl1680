@@ -314,8 +314,16 @@ def analyze_fight(
     fight_dist: float = 0.55,
     fight_score: float = 2.0,
 ) -> tuple[bool, str]:
-    """2인 이상 근접 + 바운딩박스 중첩/급격한 움직임 + 공격 자세 + 주변 노이즈(고성/충격음) + 욕설/폭언 결합 판별"""
+    """
+    2인 이상 근접 + 반드시 오디오 단서(고성/비명, 주변 충격음/고함, 욕설/폭언)가 동반될 때만 다툼으로 판별.
+    혼잡한 엘리베이터에서 여러 명이 단순히 겹쳐 서 있거나 지나가는 시각적 중첩(IoU/근접)만으로는 절대 경보를 울리지 않음.
+    """
     if len(persons) < 2:
+        return False, ""
+
+    # 오디오 단서(비명/고성, 주변 고성·충격음, 욕설/폭언) 중 최소 1개 이상이 활성 상태여야만 다툼 후보로 인정
+    has_audio_cue = bool(scream_active or loud_noise_active or hostile_keyword)
+    if not has_audio_cue:
         return False, ""
 
     best_score = 0.0
@@ -337,21 +345,21 @@ def analyze_fight(
             score = 0.0
             reasons = []
             if iou > 0.15:
-                score += 1.5
+                score += 1.0
                 reasons.append(f"신체접촉(IoU={iou:.2f})")
             elif norm_dist < effective_dist:
-                score += 1.0
+                score += 0.8
                 reasons.append(f"초근접({norm_dist:.2f})")
 
             if p1["raised_hands"] or p2["raised_hands"]:
-                score += 1.0
+                score += 0.8
                 reasons.append("팔휘두름")
 
             if scream_active:
                 score += 1.5
                 reasons.append("고성/비명동반")
             elif loud_noise_active:
-                score += 1.0
+                score += 1.2
                 reasons.append("주변고성/충격음")
 
             if hostile_keyword:
@@ -365,7 +373,7 @@ def analyze_fight(
                     d_min = min(math.hypot(p["center"][0] - pc[0], p["center"][1] - pc[1]) for pc in prev_centers)
                     motion = max(motion, d_min / max(p["diag"], 1.0))
                 if motion > 0.12:
-                    score += 1.0
+                    score += 0.8
                     reasons.append(f"격렬움직임({motion:.2f})")
 
             if score > best_score:
