@@ -6,7 +6,7 @@ Synaptics SL1680 RDK 보드(Debian 12 Bookworm) 환경에서 클라우드 연결
 
 ```text
 sl1680/
-├── elevator_demo/          # 엘리베이터 안전 모니터링 (Pose + Audio + 로컬 LLM 브리핑)
+├── elevator_demo/          # 엘리베이터 안전 모니터링 (Pose + Audio/SenseVoice STT + 로컬 LLM 브리핑)
 │   ├── elevator_monitor.py
 │   ├── run_elevator_demo.sh
 │   └── config.json
@@ -44,7 +44,7 @@ cd ~/nfs/llm
 ```
 
 ### 2. 엘리베이터 안전 모니터링 데모 (`sl1680/elevator_demo`)
-SyNAP NPU 인체 자세(YOLOv8s-Pose) 추론과 USB 마이크 오디오 분석을 결합해 쓰러짐(`FALL`), 비명(`SCREAM`), 다툼(`FIGHT`)을 실시간 감지하고, 전·중·후 3단계 스냅샷 캡처 및 로컬 LLM 관제 상황 요약을 수행합니다.
+SyNAP NPU 인체 자세(YOLOv8s-Pose) 추론과 XMOS XVF3800(`plughw:2,0`) 오디오·**SenseVoice Small 한국어 STT**를 결합해 쓰러짐(`FALL`), 고성 비명(`SCREAM`), 구조 요청 음성 키워드(`"사람 살려"`, `"도와줘"`, `"119"`, `"갇혔어요"`, `"불이야"` 등), 다툼(`FIGHT`)을 실시간 감지합니다. `1280×720` 화면 해상도에 맞춰 비율 유지 영상 스케일링 및 하단 컨트롤 바 레이아웃이 적용되어 있으며, 경보 발생 시 전·중·후 3단계 스냅샷 캡처와 로컬 LLM(`127.0.0.1:8080`, `max_tokens=160`) 관제 상황 브리핑(`llm_reports.jsonl`)을 수행합니다.
 ```bash
 cd ~/nfs/elevator_demo
 ./run_elevator_demo.sh
