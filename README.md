@@ -16,15 +16,16 @@ sl1680/
 │   ├── start_web.sh
 │   ├── stop_web.sh
 │   └── chat.sh
-├── stt/                    # NPU/ONNX 음성인식 (Whisper, SenseVoiceSmall, ALSA VAD)
+├── stt/                    # 실시간 음성인식 (SenseVoice Small INT8 + XVF3800/ALSA VAD)
 │   ├── stt_npu_demo.py
 │   ├── audio_vad.py
 │   ├── sensevoice_stt.py
-│   ├── whisper_hybrid_stt.py
-│   ├── whisper_onnx_stt.py
-│   ├── mel_preprocess.py
-│   ├── synap_npu_runner.py
-│   └── run_stt_demo.sh
+│   ├── run_stt_demo.sh
+│   └── legacy/             # 초기 Whisper Tiny NPU/ONNX 실험 코드 보관
+│       ├── whisper_hybrid_stt.py
+│       ├── whisper_onnx_stt.py
+│       ├── mel_preprocess.py
+│       └── synap_npu_runner.py
 └── vision_test/            # USB 카메라 NPU 객체/인원/얼굴 인식 데모
     ├── cam_window.py
     ├── usb_cam_npu_detect.py
@@ -50,9 +51,13 @@ cd ~/nfs/elevator_demo
 ```
 
 ### 3. 실시간 음성인식 (`sl1680/stt`) & 비전 데모 (`sl1680/vision_test`)
+`audio_vad.py`는 연결된 USB 오디오 장치 중 **XMOS XVF3800(`VID 20b1` / `Processor`)**을 최우선으로 자동 선택하며, `run_stt_demo.sh`는 작은 음성도 안정적으로 포착할 수 있도록 기본 VAD 임계값 `--threshold 220`으로 실행됩니다. 필요 시 `--device` 옵션으로 특정 ALSA 캡처 장치를 직접 지정할 수 있습니다.
 ```bash
-# 실시간 STT 데모
+# 실시간 STT 데모 (기본: XVF3800 우선 선택, --lang ko --threshold 220)
 cd ~/nfs/stt && ./run_stt_demo.sh
+
+# 특정 오디오 장치 지정 실행 예시
+cd ~/nfs/stt && ./run_stt_demo.sh --device plughw:0,0
 
 # USB 카메라 객체/얼굴 인식 윈도우
 cd ~/nfs/vision_test && ./run_cam_window.sh
