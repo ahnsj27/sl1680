@@ -375,7 +375,7 @@ class ElevatorSafetyMonitor:
         self.running = True
         self.ai_enabled = True
         self.sound_enabled = True
-        self.audio_capture_device = "plughw:1,0"
+        self.audio_capture_device = None
         self.audio_playback_device = "plughw:1,0"
         self.beeper = AlsaAlertBeeper(self.audio_playback_device)
         self.thresholds = dict(DEFAULT_THRESHOLDS)
