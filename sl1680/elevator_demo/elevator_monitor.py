@@ -10,6 +10,7 @@ import collections
 import ctypes
 import glob
 import http.client
+import io
 import json
 import math
 import os
@@ -38,6 +39,11 @@ try:
     from sensevoice_stt import SenseVoiceSTT
 except Exception:
     SenseVoiceSTT = None
+
+try:
+    from enc_media_codec import EncryptedMediaVault
+except Exception:
+    EncryptedMediaVault = None
 
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -484,6 +490,8 @@ DISTRESS_KEYWORDS = [
     "꺄악",
     "아악",
     # 6) 영어 구조·응급 요청 (SenseVoice 다국어 오인식/영문 발화 대응)
+    "헬프미",
+    "헬미",
     "help",
     "help me",
     "somebody help",
@@ -598,6 +606,7 @@ class ElevatorSafetyMonitor:
         self.running = True
         self.ai_enabled = True
         self.sound_enabled = True
+        self.save_mode = "event"  # "event" (이벤트 저장) | "always" (항상 저장)
         self.audio_capture_device = None
         self.audio_playback_device = "plughw:2,0"
         self.audio_restart_event = threading.Event()
@@ -645,6 +654,10 @@ class ElevatorSafetyMonitor:
         self.state_lock = threading.Lock()
         self.font = ImageFont.load_default()
         self.photo = None
+        try:
+            self.media_vault = EncryptedMediaVault() if EncryptedMediaVault is not None else None
+        except Exception:
+            self.media_vault = None
 
         self._build_ui()
         self._start_pipelines()
@@ -657,6 +670,8 @@ class ElevatorSafetyMonitor:
                 data = json.load(f)
             if isinstance(data.get("sound_enabled"), bool):
                 self.sound_enabled = data["sound_enabled"]
+            if data.get("save_mode") in ("event", "always"):
+                self.save_mode = data["save_mode"]
             if isinstance(data.get("audio_capture_device"), str) and data["audio_capture_device"]:
                 self.audio_capture_device = data["audio_capture_device"]
             if isinstance(data.get("audio_playback_device"), str) and data["audio_playback_device"]:
@@ -677,7 +692,8 @@ class ElevatorSafetyMonitor:
             with self.state_lock:
                 payload = {
                     "sound_enabled": bool(self.sound_enabled),
-                "audio_capture_device": self.audio_capture_device,
+                    "save_mode": self.save_mode,
+                    "audio_capture_device": self.audio_capture_device,
                 "audio_playback_device": self.audio_playback_device,
                     "thresholds": {k: round(float(v), 4) for k, v in self.thresholds.items()},
                     "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -768,6 +784,17 @@ class ElevatorSafetyMonitor:
             padx=10,
         )
         self.beep_test_btn.pack(side=tk.LEFT)
+
+        self.save_mode_btn = tk.Button(
+            ctrl_bar,
+            text="저장: 항상" if self.save_mode == "always" else "저장: 이벤트",
+            command=self.toggle_save_mode,
+            bg="#9a6700" if self.save_mode == "always" else "#444c56",
+            fg="white",
+            font=("Sans", 10, "bold"),
+            padx=10,
+        )
+        self.save_mode_btn.pack(side=tk.LEFT, padx=(6, 0))
 
         self.quit_btn = tk.Button(
             ctrl_bar,
@@ -1042,6 +1069,18 @@ class ElevatorSafetyMonitor:
         self._append_log(f"스피커 경고음 테스트 출력 ({self.audio_playback_device})")
         self.beeper.play_alarm("TEST", enabled=True, cooldown=0.3)
 
+    def toggle_save_mode(self):
+        with self.state_lock:
+            self.save_mode = "always" if self.save_mode == "event" else "event"
+            mode = self.save_mode
+        if mode == "always":
+            self.save_mode_btn.configure(text="저장: 항상", bg="#9a6700")
+            self._append_log("[저장] 모드 변경: 항상 저장 (영상 10초 MP4 + 음성 10초 연속 암호화 저장)")
+        else:
+            self.save_mode_btn.configure(text="저장: 이벤트", bg="#444c56")
+            self._append_log("[저장] 모드 변경: 이벤트 발생 시만 저장")
+        self._save_config()
+
     def _on_capture_device_change(self, selected_label: str):
         dev_id = next((did for did, lbl in self.capture_devices if lbl == selected_label), "auto")
         new_cap = None if dev_id == "auto" else dev_id
@@ -1291,7 +1330,103 @@ class ElevatorSafetyMonitor:
         threading.Thread(target=self._npu_worker, daemon=True).start()
         threading.Thread(target=self._audio_worker, daemon=True).start()
         threading.Thread(target=self._stt_worker, daemon=True).start()
+        threading.Thread(target=self._continuous_save_worker, daemon=True).start()
         self.root.after(20, self._update_ui)
+
+    def _encode_frames_to_mp4(self, raw_frames: list[bytes], fps: int = 10) -> bytes | None:
+        if not raw_frames:
+            return None
+        tmp_mp4 = f"/dev/shm/sl1680_clip_{os.getpid()}_{threading.get_ident()}.mp4"
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loglevel", "error",
+            "-f", "rawvideo",
+            "-pix_fmt", "rgb24",
+            "-s", f"{WIDTH}x{HEIGHT}",
+            "-r", str(fps),
+            "-i", "pipe:0",
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            tmp_mp4,
+        ]
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            assert proc.stdin is not None
+            for raw in raw_frames:
+                proc.stdin.write(raw)
+            proc.stdin.close()
+            proc.wait(timeout=20)
+            if proc.returncode == 0 and os.path.exists(tmp_mp4):
+                with open(tmp_mp4, "rb") as f:
+                    return f.read()
+        except Exception:
+            pass
+        finally:
+            try:
+                if os.path.exists(tmp_mp4):
+                    os.remove(tmp_mp4)
+            except OSError:
+                pass
+        return None
+
+    def _flush_mp4_async(self, raw_frames: list[bytes], filename: str, event_type: str, ts: float, fps: int = 10):
+        def _job():
+            if self.media_vault is None:
+                return
+            mp4_bytes = self._encode_frames_to_mp4(raw_frames, fps=fps)
+            if mp4_bytes:
+                try:
+                    self.media_vault.save_mp4_bytes(
+                        mp4_bytes=mp4_bytes,
+                        filename=filename,
+                        event_type=event_type,
+                        ts=ts,
+                    )
+                except Exception:
+                    pass
+
+        threading.Thread(target=_job, daemon=True).start()
+
+    def _continuous_save_worker(self):
+        """'저장: 항상' 모드일 때 10fps로 10초(100프레임) 단위 MP4 클립을 /mnt/storage에 암호화 저장"""
+        cont_frames: list[bytes] = []
+        last_sample = 0.0
+        clip_start_ts = 0.0
+        while self.running:
+            with self.state_lock:
+                mode = self.save_mode
+            if mode != "always" or self.media_vault is None:
+                if len(cont_frames) >= 5:
+                    ts_str = time.strftime("%Y%m%d_%H%M%S", time.localtime(clip_start_ts or time.time()))
+                    self._flush_mp4_async(list(cont_frames), f"{ts_str}_CONT.mp4", "CONTINUOUS", clip_start_ts or time.time(), fps=10)
+                cont_frames.clear()
+                clip_start_ts = 0.0
+                time.sleep(0.25)
+                continue
+
+            now = time.time()
+            if (now - last_sample) < 0.1:
+                time.sleep(0.02)
+                continue
+            with self.frame_lock:
+                raw = self.latest_frame
+            if raw is None:
+                time.sleep(0.05)
+                continue
+
+            last_sample = now
+            if not cont_frames:
+                clip_start_ts = now
+            cont_frames.append(raw)
+
+            if len(cont_frames) >= 100:  # 10초 @ 10fps
+                ts_str = time.strftime("%Y%m%d_%H%M%S", time.localtime(clip_start_ts))
+                self._flush_mp4_async(list(cont_frames), f"{ts_str}_CONT.mp4", "CONTINUOUS", clip_start_ts, fps=10)
+                cont_frames.clear()
+                clip_start_ts = 0.0
 
     def _read_frames(self):
         stdout = self.proc.stdout
@@ -1308,6 +1443,20 @@ class ElevatorSafetyMonitor:
                 self.latest_frame = raw
                 self.ai_input_frame = raw
                 self.frame_ring.append((now, raw))
+
+    def _save_enc_jpeg(self, jpg_path: str, event_type: str, ts_str: str):
+        if self.media_vault is None:
+            return
+        try:
+            with open(jpg_path, "rb") as f:
+                jpeg_bytes = f.read()
+            self.media_vault.save_jpeg_bytes(
+                jpeg_bytes=jpeg_bytes,
+                filename=os.path.basename(jpg_path),
+                event_type=event_type,
+            )
+        except Exception:
+            pass
 
     def _capture_event_snapshots(self, event_type: str, detail: str, cooldown: float = 4.0):
         now = time.time()
@@ -1330,29 +1479,43 @@ class ElevatorSafetyMonitor:
             before_raw = ring_copy[0][1]
             p_before = os.path.join(SNAPSHOT_DIR, f"{ts_str}_{event_type}_before.jpg")
             Image.frombytes("RGB", (WIDTH, HEIGHT), before_raw).save(p_before, quality=90)
+            self._save_enc_jpeg(p_before, event_type, ts_str)
             saved_files.append(os.path.basename(p_before))
 
         # 이벤트 발생 시점 프레임
         now_raw = curr_raw if curr_raw is not None else ring_copy[-1][1]
         p_now = os.path.join(SNAPSHOT_DIR, f"{ts_str}_{event_type}_now.jpg")
         Image.frombytes("RGB", (WIDTH, HEIGHT), now_raw).save(p_now, quality=90)
+        self._save_enc_jpeg(p_now, event_type, ts_str)
         saved_files.append(os.path.basename(p_now))
 
-        # 0.7초 후 사후 프레임 비동기 저장
+        # 0.7초 후 사후 프레임 비동기 저장 + 이벤트 MP4 클립 생성
         def _save_after():
-            time.sleep(0.7)
-            if not self.running:
-                return
-            with self.frame_lock:
-                after_raw = self.latest_frame
-            all_files = list(saved_files)
-            if after_raw is not None:
-                p_after = os.path.join(SNAPSHOT_DIR, f"{ts_str}_{event_type}_after.jpg")
-                Image.frombytes("RGB", (WIDTH, HEIGHT), after_raw).save(p_after, quality=90)
-                all_files.append(os.path.basename(p_after))
-                self._append_log(f"[{event_type}] 캡처 완료: {', '.join(all_files)} ({detail})")
-            if event_type != "MANUAL":
-                self._trigger_llm_summary(event_type, detail, all_files)
+            post_frames: list[bytes] = []
+            for step in range(15):
+                if not self.running:
+                    return
+                time.sleep(0.1)
+                with self.frame_lock:
+                    fr = self.latest_frame
+                if fr is not None:
+                    post_frames.append(fr)
+                if step == 6:
+                    all_files = list(saved_files)
+                    if fr is not None:
+                        p_after = os.path.join(SNAPSHOT_DIR, f"{ts_str}_{event_type}_after.jpg")
+                        Image.frombytes("RGB", (WIDTH, HEIGHT), fr).save(p_after, quality=90)
+                        self._save_enc_jpeg(p_after, event_type, ts_str)
+                        all_files.append(os.path.basename(p_after))
+                        self._append_log(f"[{event_type}] 캡처 완료: {', '.join(all_files)} ({detail})")
+                    if event_type != "MANUAL":
+                        self._trigger_llm_summary(event_type, detail, all_files)
+
+            if self.media_vault is not None:
+                pre_frames = [r for _, r in ring_copy[::3]]
+                clip_frames = pre_frames + post_frames
+                if len(clip_frames) >= 5:
+                    self._flush_mp4_async(clip_frames, f"{ts_str}_{event_type}.mp4", event_type, now, fps=10)
 
         threading.Thread(target=_save_after, daemon=True).start()
 
@@ -1430,10 +1593,10 @@ class ElevatorSafetyMonitor:
         try:
             with self.state_lock:
                 self.stt_status = "SenseVoice 모델 로딩 중..."
-            stt = SenseVoiceSTT(language="ko", num_threads=2)
+            stt = SenseVoiceSTT(language="auto", num_threads=2)
             with self.state_lock:
                 self.stt_status = "구조요청 음성인식 활성"
-            self._append_log("[STT] SenseVoice Small 한국어 구조요청 인식 준비 완료")
+            self._append_log("[STT] SenseVoice Small 한국어/영어 구조요청 인식 준비 완료")
         except Exception as e:
             with self.state_lock:
                 self.stt_status = f"STT 로드 오류"
@@ -1518,6 +1681,9 @@ class ElevatorSafetyMonitor:
                 min_speech_samples = int(16000 * 0.5)
                 max_speech_samples = int(16000 * 6.0)
                 silence_limit_chunks = 8  # 0.64s 무음 시 발화 종료 후 STT 전달
+                cont_audio_chunks: list[np.ndarray] = []
+                cont_audio_samples = 0
+                cont_audio_limit = 16000 * 10  # '항상' 모드 10초 단위 연속 음성 저장
 
                 while self.running and not self.audio_restart_event.is_set():
                     chunk = streamer.read_chunk()
@@ -1528,6 +1694,27 @@ class ElevatorSafetyMonitor:
                         shf = self.thresholds["scream_hf"]
                         lm = self.thresholds["loud_mult"]
                         lrms = self.thresholds["loud_rms_min"]
+                        cur_save_mode = self.save_mode
+                    if cur_save_mode == "always" and self.media_vault is not None:
+                        cont_audio_chunks.append(chunk)
+                        cont_audio_samples += len(chunk)
+                        if cont_audio_samples >= cont_audio_limit:
+                            try:
+                                pcm_cont = np.concatenate(cont_audio_chunks)
+                                clip_name = f"{time.strftime('%Y%m%d_%H%M%S')}_CONT.wav"
+                                self.media_vault.save_pcm_clip(
+                                    pcm_cont.tobytes(),
+                                    filename=clip_name,
+                                    event_type="CONTINUOUS",
+                                    sample_rate=16000,
+                                )
+                            except Exception:
+                                pass
+                            cont_audio_chunks.clear()
+                            cont_audio_samples = 0
+                    elif cont_audio_chunks:
+                        cont_audio_chunks.clear()
+                        cont_audio_samples = 0
                     is_scream, rms, high_ratio, peak_freq = analyze_scream_chunk(
                         chunk, self.baseline_rms, scream_mult=sm, scream_hf=shf
                     )
@@ -1574,6 +1761,18 @@ class ElevatorSafetyMonitor:
                             in_speech = False
                             if collected_samples >= min_speech_samples and voiced_chunks >= 3:
                                 pcm_i16 = np.concatenate(speech_chunks)
+                                if self.media_vault is not None and (is_scream or rms >= loud_gate):
+                                    try:
+                                        ev_name = "SCREAM" if is_scream else "LOUD"
+                                        clip_name = f"{time.strftime('%Y%m%d_%H%M%S')}_{ev_name}.wav"
+                                        self.media_vault.save_pcm_clip(
+                                            pcm_i16.tobytes(),
+                                            filename=clip_name,
+                                            event_type=ev_name,
+                                            sample_rate=16000,
+                                        )
+                                    except Exception:
+                                        pass
                                 audio_f32 = pcm_i16.astype(np.float32) / 32768.0
                                 if self.stt_queue.full():
                                     try:
