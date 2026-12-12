@@ -13,6 +13,8 @@ import http.client
 import json
 import math
 import os
+import queue
+import re
 import struct
 import subprocess
 import threading
@@ -31,6 +33,11 @@ try:
     from audio_vad import AlsaVadStreamer
 except Exception:
     AlsaVadStreamer = None
+
+try:
+    from sensevoice_stt import SenseVoiceSTT
+except Exception:
+    SenseVoiceSTT = None
 
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -363,12 +370,121 @@ def analyze_scream_chunk(
     return is_scream, rms, high_ratio, peak_freq
 
 
+DISTRESS_KEYWORDS = [
+    # 1) 직접 구조 요청 (한국어)
+    "사람살려",
+    "살려줘",
+    "살려주",
+    "살려주세요",
+    "도와줘",
+    "도와주",
+    "도와주세요",
+    "도움요청",
+    "도움이필요",
+    "구해줘",
+    "구해주",
+    "구조해",
+    "구조요청",
+    "누구없어요",
+    "거기누구",
+    "밖에누구",
+    # 2) 신고 및 응급 의료 상황
+    "신고해",
+    "경찰불러",
+    "구급차",
+    "119",
+    "112",
+    "응급",
+    "위급",
+    "위험해",
+    "쓰러졌",
+    "기절했",
+    "의식이없",
+    "숨을못",
+    "호흡곤란",
+    "가슴이아파",
+    "피나",
+    "피가나",
+    "다쳤어",
+    # 3) 폭행·위협·제지 표현
+    "하지마",
+    "그만해",
+    "때리지마",
+    "밀지마",
+    "놓아줘",
+    "놔줘",
+    "오지마",
+    "다가오지마",
+    "위협",
+    "폭행",
+    "강도",
+    "괴한",
+    "무서워",
+    # 4) 엘리베이터 갇힘·고장·화재
+    "갇혔",
+    "갇혀",
+    "문열어",
+    "문이안열",
+    "엘리베이터고장",
+    "멈췄어",
+    "추락",
+    "비상벨",
+    "인터폰",
+    "불이야",
+    "연기나",
+    "타는냄새",
+    # 5) 감탄사/비명 발화 (오탐 방지를 위해 정확 일치 또는 2음절 이상)
+    "으악",
+    "꺄악",
+    "아악",
+    # 6) 영어 구조·응급 요청 (SenseVoice 다국어 오인식/영문 발화 대응)
+    "help",
+    "help me",
+    "somebody help",
+    "save me",
+    "emergency",
+    "call 911",
+    "call 119",
+    "call the police",
+    "let me out",
+    "i am trapped",
+    "im trapped",
+    "stop it",
+    "dont touch me",
+    "fire",
+]
+
+
+def match_distress_keyword(text: str) -> str | None:
+    """인식된 한국어/영어 발화에서 구조 요청 및 위급 키워드를 탐지"""
+    raw_lower = text.strip().lower()
+    cleaned = re.sub(r"[^\w가-힣a-zA-Z0-9]", "", raw_lower)
+    if not cleaned:
+        return None
+    for kw in DISTRESS_KEYWORDS:
+        # 순수 영문/숫자 짧은 키워드('help', 'fire', '119' 등)는 단어 경계 또는 문장 일치 우선 검사
+        if re.fullmatch(r"[a-z0-9 ]+", kw):
+            if re.search(rf"\b{re.escape(kw)}\b", raw_lower):
+                return kw
+        kw_norm = re.sub(r"[^\w가-힣a-zA-Z0-9]", "", kw).lower()
+        if kw_norm and kw_norm in cleaned:
+            return kw
+    return None
+
+
 class ElevatorSafetyMonitor:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("SL1680 엘리베이터 안전 모니터링 AI (쓰러짐 / 비명 / 다툼 감지)")
-        self.root.geometry("1120x700+30+20")
-        self.root.minsize(840, 540)
+        scr_w = self.root.winfo_screenwidth()
+        scr_h = self.root.winfo_screenheight()
+        # 1280x720 환경에서 상단 패널/타이틀바를 제외한 가용 영역 내에 창 전체(하단 버튼 포함)가 들어오도록 자동 조정
+        win_w = min(1240, max(960, scr_w - 24))
+        win_h = min(650, max(540, scr_h - 68))
+        pos_x = max(0, (scr_w - win_w) // 2)
+        pos_y = max(0, min(24, (scr_h - win_h) // 2))
+        self.root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+        self.root.minsize(840, 500)
         self.root.protocol("WM_DELETE_WINDOW", self.quit_app)
         self.root.bind("<Escape>", lambda _e: self.quit_app())
 
@@ -407,6 +523,9 @@ class ElevatorSafetyMonitor:
 
         # 오디오 상태
         self.audio_status = "초기화 중..."
+        self.stt_status = "SenseVoice 로딩 대기"
+        self.last_stt_text = ""
+        self.stt_queue: queue.Queue = queue.Queue(maxsize=3)
         self.current_rms = 0.0
         self.baseline_rms = 450.0
         self.high_freq_ratio = 0.0
@@ -475,25 +594,25 @@ class ElevatorSafetyMonitor:
             textvariable=self.banner_var,
             bg="#1f6feb",
             fg="white",
-            font=("Sans", 14, "bold"),
-            pady=8,
+            font=("Sans", 13, "bold"),
+            pady=5,
         )
         self.banner_label.pack(fill=tk.X)
 
         main_frame = tk.Frame(self.root)
         main_frame.pack(fill=tk.BOTH, expand=True)
 
-        # 좌측: 실시간 카메라 + 스켈레톤/경보 오버레이
+        # 좌측: 하단 컨트롤 바를 먼저 고정 배치해 1280x720에서도 버튼이 절대 가려지지 않도록 구성
         left_panel = tk.Frame(main_frame, bg="#111111")
         left_panel.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
+        ctrl_bar = tk.Frame(left_panel, bg="#1e1e1e", pady=5, padx=8)
+        ctrl_bar.pack(side=tk.BOTTOM, fill=tk.X, padx=8, pady=(0, 6))
+
         self.video_canvas = tk.Canvas(left_panel, bg="black", highlightthickness=0)
-        self.video_canvas.pack(fill=tk.BOTH, expand=True, padx=8, pady=(8, 4))
+        self.video_canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=8, pady=(6, 4))
         self.video_canvas.bind("<Configure>", self._on_canvas_resize)
         self.canvas_img_id = None
-
-        ctrl_bar = tk.Frame(left_panel, bg="#1e1e1e", pady=6, padx=8)
-        ctrl_bar.pack(fill=tk.X, padx=8, pady=(0, 8))
 
         self.ai_btn = tk.Button(
             ctrl_bar,
@@ -551,14 +670,14 @@ class ElevatorSafetyMonitor:
         self.quit_btn.pack(side=tk.RIGHT)
 
         # 우측: 3대 이상징후 상태 카드 + 민감도 조절 + 이벤트 로그
-        right_panel = tk.Frame(main_frame, width=380, bg="#f6f8fa", padx=10, pady=8)
+        right_panel = tk.Frame(main_frame, width=380, bg="#f6f8fa", padx=10, pady=5)
         right_panel.pack(side=tk.RIGHT, fill=tk.Y)
         right_panel.pack_propagate(False)
 
-        tk.Label(right_panel, text="엘리베이터 이상 징후 판별", font=("Sans", 11, "bold"), bg="#f6f8fa").pack(anchor="w")
+        tk.Label(right_panel, text="엘리베이터 이상 징후 판별", font=("Sans", 10, "bold"), bg="#f6f8fa").pack(anchor="w")
 
         self.card_fall = self._make_status_card(right_panel, "1. 쓰러짐 (Fall - Pose)", "정상")
-        self.card_scream = self._make_status_card(right_panel, "2. 비명 (Scream - Audio)", "정상")
+        self.card_scream = self._make_status_card(right_panel, "2. 비명 / 구조요청 (Audio+STT)", "정상")
         self.card_fight = self._make_status_card(right_panel, "3. 다툼 (Fight - Pose+Audio)", "정상")
 
         self.info_label = tk.Label(
@@ -568,10 +687,10 @@ class ElevatorSafetyMonitor:
             bg="#ffffff",
             relief=tk.GROOVE,
             padx=8,
-            pady=5,
-            font=("Sans", 9),
+            pady=4,
+            font=("Sans", 8),
         )
-        self.info_label.pack(fill=tk.X, pady=(4, 4))
+        self.info_label.pack(fill=tk.X, pady=(3, 3))
 
         self._build_tuning_panel(right_panel)
 
@@ -582,9 +701,9 @@ class ElevatorSafetyMonitor:
             bg="#f6f8fa",
             fg="#0969da",
             padx=6,
-            pady=4,
+            pady=3,
         )
-        llm_box.pack(fill=tk.X, pady=(0, 6))
+        llm_box.pack(fill=tk.X, pady=(0, 4))
 
         llm_hdr = tk.Frame(llm_box, bg="#f6f8fa")
         llm_hdr.pack(fill=tk.X, pady=(0, 3))
@@ -732,16 +851,16 @@ class ElevatorSafetyMonitor:
         self.beeper.play_alarm("TEST", enabled=True, cooldown=0.3)
 
     def _make_status_card(self, parent: tk.Widget, title: str, initial_state: str) -> dict:
-        frame = tk.Frame(parent, bg="#ffffff", relief=tk.RIDGE, bd=1, padx=8, pady=6)
-        frame.pack(fill=tk.X, pady=4)
+        frame = tk.Frame(parent, bg="#ffffff", relief=tk.RIDGE, bd=1, padx=8, pady=4)
+        frame.pack(fill=tk.X, pady=2)
         top = tk.Frame(frame, bg="#ffffff")
         top.pack(fill=tk.X)
         title_lbl = tk.Label(top, text=title, font=("Sans", 9, "bold"), bg="#ffffff", fg="#24292f")
         title_lbl.pack(side=tk.LEFT)
-        badge_lbl = tk.Label(top, text=initial_state, font=("Sans", 9, "bold"), bg="#dafbe1", fg="#1a7f37", padx=6, pady=1)
+        badge_lbl = tk.Label(top, text=initial_state, font=("Sans", 8, "bold"), bg="#dafbe1", fg="#1a7f37", padx=6, pady=1)
         badge_lbl.pack(side=tk.RIGHT)
         detail_lbl = tk.Label(frame, text="이상 징후 없음", font=("Sans", 8), bg="#ffffff", fg="#57606a", anchor="w")
-        detail_lbl.pack(fill=tk.X, pady=(2, 0))
+        detail_lbl.pack(fill=tk.X, pady=(1, 0))
         return {"frame": frame, "badge": badge_lbl, "detail": detail_lbl}
 
     def _append_log(self, msg: str):
@@ -933,6 +1052,7 @@ class ElevatorSafetyMonitor:
         threading.Thread(target=self._read_frames, daemon=True).start()
         threading.Thread(target=self._npu_worker, daemon=True).start()
         threading.Thread(target=self._audio_worker, daemon=True).start()
+        threading.Thread(target=self._stt_worker, daemon=True).start()
         self.root.after(20, self._update_ui)
 
     def _read_frames(self):
@@ -1058,6 +1178,61 @@ class ElevatorSafetyMonitor:
                         self._capture_event_snapshots("FIGHT", self.fight_detail)
                         self.beeper.play_alarm("FIGHT", enabled=self.sound_enabled)
 
+    def _stt_worker(self):
+        if SenseVoiceSTT is None:
+            with self.state_lock:
+                self.stt_status = "SenseVoice 모듈 없음"
+            self._append_log("[STT] SenseVoiceSTT 임포트 실패 (음압 비명 감지만 동작)")
+            return
+
+        try:
+            with self.state_lock:
+                self.stt_status = "SenseVoice 모델 로딩 중..."
+            stt = SenseVoiceSTT(language="ko", num_threads=2)
+            with self.state_lock:
+                self.stt_status = "구조요청 음성인식 활성"
+            self._append_log("[STT] SenseVoice Small 한국어 구조요청 인식 준비 완료")
+        except Exception as e:
+            with self.state_lock:
+                self.stt_status = f"STT 로드 오류"
+            self._append_log(f"[STT] 모델 초기화 실패: {e}")
+            return
+
+        while self.running:
+            try:
+                audio_f32 = self.stt_queue.get(timeout=0.3)
+            except queue.Empty:
+                continue
+            if not self.running:
+                break
+            try:
+                res = stt.transcribe_audio(audio_f32, 16000)
+                text = res.get("text", "").strip()
+                cleaned = re.sub(r"[\s\.,!\?~…·\-]+", "", text)
+                if not cleaned:
+                    continue
+
+                kw = match_distress_keyword(text)
+                now = time.time()
+                with self.state_lock:
+                    self.last_stt_text = text[:24]
+                    if kw is not None:
+                        was_active = now < self.scream_hold_until
+                        self.scream_hold_until = now + 3.0
+                        self.scream_detail = f"구조요청('{kw}'): \"{text[:22]}\""
+                    else:
+                        was_active = True
+
+                if kw is not None:
+                    if not was_active:
+                        self._append_log(f"[경보] 구조요청 음성 감지! 키워드='{kw}' / 인식문장=\"{text}\"")
+                        self._capture_event_snapshots("SCREAM", f"구조요청('{kw}'): {text}")
+                        self.beeper.play_alarm("SCREAM", enabled=self.sound_enabled)
+                else:
+                    self._append_log(f"[STT] 발화: \"{text}\" ({res.get('infer_ms', 0)}ms)")
+            except Exception as e:
+                self._append_log(f"[STT] 추론 오류: {e}")
+
     def _audio_worker(self):
         if AlsaVadStreamer is None:
             with self.state_lock:
@@ -1076,6 +1251,17 @@ class ElevatorSafetyMonitor:
                 self.audio_status = f"card {streamer.card_idx} ({streamer.card_id}) 활성"
             self._append_log(f"[오디오] USB 마이크 연결 완료 (기준 RMS={base:.0f})")
 
+            # VAD 발화 버퍼링 상태 (stt_npu_demo와 동일한 80ms 청크 기반 구조요청 발화 추출)
+            pre_roll = collections.deque(maxlen=5)  # 0.4s
+            speech_chunks: list[np.ndarray] = []
+            in_speech = False
+            silence_chunks = 0
+            voiced_chunks = 0
+            collected_samples = 0
+            min_speech_samples = int(16000 * 0.5)
+            max_speech_samples = int(16000 * 6.0)
+            silence_limit_chunks = 8  # 0.64s 무음 시 발화 종료 후 STT 전달
+
             while self.running:
                 chunk = streamer.read_chunk()
                 if chunk is None:
@@ -1092,14 +1278,54 @@ class ElevatorSafetyMonitor:
                     self.high_freq_ratio = high_ratio
                     if not is_scream and rms < self.baseline_rms * 2.2:
                         self.baseline_rms = 0.96 * self.baseline_rms + 0.04 * max(rms, 180.0)
+                    vad_gate = max(self.baseline_rms * 1.45, 220.0)
                     if is_scream:
                         was_active = now < self.scream_hold_until
                         self.scream_hold_until = now + 2.5
-                        self.scream_detail = f"RMS={rms:.0f}, 고주파={high_ratio*100:.0f}%, {peak_freq:.0f}Hz"
+                        self.scream_detail = f"비명음 RMS={rms:.0f}, 고주파={high_ratio*100:.0f}%, {peak_freq:.0f}Hz"
                         if not was_active:
                             self._append_log(f"[경보] 비명/고성 감지! ({self.scream_detail})")
                             self._capture_event_snapshots("SCREAM", self.scream_detail)
                             self.beeper.play_alarm("SCREAM", enabled=self.sound_enabled)
+
+                # 발화 구간 추출 후 SenseVoice STT 큐로 비동기 전달
+                is_voiced = rms >= vad_gate
+                if not in_speech:
+                    pre_roll.append(chunk)
+                    if is_voiced:
+                        in_speech = True
+                        silence_chunks = 0
+                        voiced_chunks = 1
+                        speech_chunks = list(pre_roll)
+                        collected_samples = sum(len(c) for c in speech_chunks)
+                        pre_roll.clear()
+                else:
+                    speech_chunks.append(chunk)
+                    collected_samples += len(chunk)
+                    if is_voiced:
+                        silence_chunks = 0
+                        voiced_chunks += 1
+                    else:
+                        silence_chunks += 1
+
+                    if silence_chunks >= silence_limit_chunks or collected_samples >= max_speech_samples:
+                        in_speech = False
+                        if collected_samples >= min_speech_samples and voiced_chunks >= 3:
+                            pcm_i16 = np.concatenate(speech_chunks)
+                            audio_f32 = pcm_i16.astype(np.float32) / 32768.0
+                            if self.stt_queue.full():
+                                try:
+                                    self.stt_queue.get_nowait()
+                                except queue.Empty:
+                                    pass
+                            try:
+                                self.stt_queue.put_nowait(audio_f32)
+                            except queue.Full:
+                                pass
+                        speech_chunks.clear()
+                        collected_samples = 0
+                        silence_chunks = 0
+                        voiced_chunks = 0
         except Exception as e:
             with self.state_lock:
                 self.audio_status = f"마이크 오류: {e}"
@@ -1162,6 +1388,8 @@ class ElevatorSafetyMonitor:
             fight_det = self.fight_detail
             scream_det = self.scream_detail
             aud_stat = self.audio_status
+            stt_stat = self.stt_status
+            last_stt = self.last_stt_text
             rms = self.current_rms
             base_rms = self.baseline_rms
             hf_ratio = self.high_freq_ratio
@@ -1170,7 +1398,7 @@ class ElevatorSafetyMonitor:
         if fall_on:
             alerts.append("쓰러짐(FALL)")
         if scream_on:
-            alerts.append("비명(SCREAM)")
+            alerts.append("비명/구조요청(SCREAM)")
         if fight_on:
             alerts.append("다툼(FIGHT)")
 
@@ -1185,10 +1413,11 @@ class ElevatorSafetyMonitor:
         self._set_card_state(self.card_scream, scream_on, scream_det)
         self._set_card_state(self.card_fight, fight_on, fight_det)
 
+        stt_line = f"STT: {stt_stat}" + (f" ({last_stt})" if last_stt else "")
         self.info_label.configure(
             text=(
                 f"인원: {len(persons)}명 | NPU Pose: {npu_ms:.1f} ms\n"
-                f"오디오: {aud_stat}\n"
+                f"오디오: {aud_stat} | {stt_line}\n"
                 f"음압 RMS: {rms:.0f} (기준 {base_rms:.0f}) | 고주파비: {hf_ratio*100:.0f}%"
             )
         )
@@ -1200,11 +1429,20 @@ class ElevatorSafetyMonitor:
             if alerts:
                 d = ImageDraw.Draw(img)
                 d.rectangle([2, 2, WIDTH - 3, HEIGHT - 3], outline=(255, 59, 48), width=6)
-            disp = img.resize((max(160, self.view_w), max(120, self.view_h)), Image.Resampling.BILINEAR)
+            # 캔버스 크기에 맞춰 원본 4:3 비율 유지하며 스케일링 (하단 버튼 영역 침범 방지)
+            avail_w = max(160, self.view_w)
+            avail_h = max(120, self.view_h)
+            scale = min(avail_w / float(WIDTH), avail_h / float(HEIGHT))
+            disp_w = max(160, int(WIDTH * scale))
+            disp_h = max(120, int(HEIGHT * scale))
+            off_x = max(0, (avail_w - disp_w) // 2)
+            off_y = max(0, (avail_h - disp_h) // 2)
+            disp = img.resize((disp_w, disp_h), Image.Resampling.BILINEAR)
             self.photo = ImageTk.PhotoImage(image=disp)
             if self.canvas_img_id is None:
-                self.canvas_img_id = self.video_canvas.create_image(0, 0, anchor=tk.NW, image=self.photo)
+                self.canvas_img_id = self.video_canvas.create_image(off_x, off_y, anchor=tk.NW, image=self.photo)
             else:
+                self.video_canvas.coords(self.canvas_img_id, off_x, off_y)
                 self.video_canvas.itemconfigure(self.canvas_img_id, image=self.photo)
 
         self.root.after(25, self._update_ui)
