@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REMOTE_USER="${REMOTE_USER:-debian}"
 REMOTE_HOST="${REMOTE_HOST:-192.168.123.130}"
-REMOTE_DIR="${REMOTE_DIR:-/mnt/storage/storage/enc_media}"
+REMOTE_DIR="${REMOTE_DIR:-/mnt/sdcard/storage/enc_media}"
 LOCAL_DIR="${1:-${SCRIPT_DIR}/enc_media}"
 
 mkdir -p "${LOCAL_DIR}"

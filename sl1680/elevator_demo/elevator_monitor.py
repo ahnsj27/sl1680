@@ -1404,7 +1404,7 @@ class ElevatorSafetyMonitor:
         threading.Thread(target=_job, daemon=True).start()
 
     def _continuous_save_worker(self):
-        """'저장: 항상' 모드일 때 10fps로 10초(100프레임) 단위 MP4 클립을 /mnt/storage에 암호화 저장"""
+        """'저장: 항상' 모드일 때 10fps로 10초(100프레임) 단위 MP4 클립을 /mnt/sdcard에 암호화 저장"""
         cont_frames: list[bytes] = []
         last_sample = 0.0
         clip_start_ts = 0.0

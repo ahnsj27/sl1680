@@ -185,7 +185,7 @@ def main():
     ap.add_argument("--user", default="debian", help="sl1680 SSH 사용자명")
     ap.add_argument("--port", type=int, default=22, help="sl1680 SSH 포트")
     ap.add_argument("--identity", help="SSH 개인키 경로 (선택)")
-    ap.add_argument("--remote-dir", default="/mnt/storage/storage/enc_media", help="sl1680 원본 디렉터리")
+    ap.add_argument("--remote-dir", default="/mnt/sdcard/storage/enc_media", help="sl1680 원본 디렉터리")
     ap.add_argument("--local-dir", type=Path, default=Path("./enc_media"), help="billylinux 저장/조회 폴더")
     ap.add_argument("--key", type=Path, default=Path("./sl1680_enc_media.key"), help=".enc 복호화용 32B 키 파일")
     ap.add_argument("--open", dest="target_file", type=Path, help="특정 영상/JPEG/WAV(.enc 포함) 1개만 열어 재생")

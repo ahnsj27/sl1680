@@ -1,5 +1,5 @@
 #!/bin/bash
-LOG="/mnt/storage/storage/aging_test_$(date +%Y%m%d_%H%M%S).log"
+LOG="/mnt/sdcard/storage/aging_test_$(date +%Y%m%d_%H%M%S).log"
 echo "timestamp,pid,rss_kb,cpu_pct,threads,fds,ffmpeg_cnt,gst_cnt,root_avail_kb,storage_avail_kb,temp_mc" > "$LOG"
 
 while true; do
@@ -16,7 +16,7 @@ while true; do
     FF_CNT=$(pgrep -fc ffmpeg)
     GST_CNT=$(pgrep -fc gst-launch)
     ROOT_AVAIL=$(df -k / | awk 'NR==2{print $4}')
-    STOR_AVAIL=$(df -k /mnt/storage | awk 'NR==2{print $4}')
+    STOR_AVAIL=$(df -k /mnt/sdcard | awk 'NR==2{print $4}')
     TEMP=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0)
 
     echo "$TS,$PID,$RSS,$CPU,$TH,$FD,$FF_CNT,$GST_CNT,$ROOT_AVAIL,$STOR_AVAIL,$TEMP" >> "$LOG"

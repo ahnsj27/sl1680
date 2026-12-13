@@ -29,7 +29,7 @@ DEFAULT_DIR = Path("/media/billy/e628e9fa-ed4f-42e4-a089-0cf905cd90d2/work/synap
 DEFAULT_KEY = DEFAULT_DIR / "sl1680_enc_media.key"
 DEFAULT_REMOTE_IP = "192.168.123.130"
 DEFAULT_REMOTE_USER = "debian"
-DEFAULT_REMOTE_MEDIA_DIR = "/mnt/storage/storage/enc_media"
+DEFAULT_REMOTE_MEDIA_DIR = "/mnt/sdcard/storage/enc_media"
 DEFAULT_REMOTE_KEY_PATH = "/home/debian/.config/sl1680_enc_media.key"
 
 

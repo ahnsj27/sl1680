@@ -104,7 +104,7 @@ def list_media(base_dir: Path):
 def main():
     ap = argparse.ArgumentParser(description="SL1680 암호화 영상/음성 복호화 및 재생 도구")
     ap.add_argument("--key", required=True, help="32-byte AES-256 키 파일 경로")
-    ap.add_argument("--dir", help="암호화 저장 루트 디렉터리(/mnt/storage/storage/enc_media)")
+    ap.add_argument("--dir", help="암호화 저장 루트 디렉터리(/mnt/sdcard/storage/enc_media)")
     ap.add_argument("--list", action="store_true", help="암호화 파일 목록 출력")
     ap.add_argument("--play-audio", help="재생할 .wav.enc 파일 경로")
     ap.add_argument("--play-video-dir", help="재생할 .jpg.enc가 있는 디렉터리 경로")

@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 MAGIC = b"SL1680E1"
 NONCE_LEN = 12
-DEFAULT_ENC_DIR = "/mnt/storage/storage/enc_media"
+DEFAULT_ENC_DIR = "/mnt/sdcard/storage/enc_media"
 DEFAULT_KEY_PATH = "/home/debian/.config/sl1680_enc_media.key"
 
 
